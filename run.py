@@ -3,11 +3,15 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 import threading
 import webbrowser
 from pathlib import Path
 
-os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "garbage_collection_threshold:0.8,max_split_size_mb:128")
+os.environ.setdefault(
+    "PYTORCH_CUDA_ALLOC_CONF",
+    "max_split_size_mb:128" if sys.platform == "win32" else "expandable_segments:True",
+)
 
 from brain.agent import SleepingBrain
 from server import BrainServer
@@ -163,7 +167,7 @@ def run_cli(brain: SleepingBrain) -> None:
             except Exception as exc:
                 print(f"[BŁĄD] {exc}")
     finally:
-        brain.language_cortex.shutdown()
+        brain.shutdown()
 
 
 def main() -> None:

@@ -40,7 +40,10 @@ class BiologicalAssociativeCortex(nn.Module):
         with ZERO global loss.backward() through the cortex.
     """
 
-    def __init__(self, cfg: BrainConfig, device: torch.device) -> None:
+    def __init__(
+        self, cfg: BrainConfig, device: torch.device,
+        *, clock_association: Callable[[], torch.Tensor] | None = None,
+    ) -> None:
         super().__init__()
         self.cfg = cfg
         self.device = device
@@ -62,23 +65,10 @@ class BiologicalAssociativeCortex(nn.Module):
             device,
         )
 
-        # Register as non-grad buffers so PyTorch NEVER backpropagates through cortical weights
-        w_in = torch.randn(self.num_neurons, self.sensory_dim, device=device, dtype=torch.float32)
-        w_in = F.normalize(w_in, dim=-1) * 0.25
-        self.register_buffer("W_in", w_in.to(dtype=self.weight_dtype))
-
-        # Sparse initial recurrent connectivity with strictly zero diagonal stored in QuantizedSynapseMatrix (FP8)
-        w_rec = torch.randn(self.num_neurons, self.num_neurons, device=device, dtype=torch.float32) * 0.02
-        sparse_mask = (torch.rand_like(w_rec) < 0.08).float()
-        w_rec = w_rec * sparse_mask
-        w_rec.fill_diagonal_(0.0)
-        self.W_rec: QuantizedSynapseMatrix = QuantizedSynapseMatrix.from_tensor(
-            w_rec,
-            mode=self.bio_synapse_mode,
-            device=device,
-        )
-        self.W_rec.fill_diagonal_(0.0)
-        del w_in, w_rec, sparse_mask
+        # Register as non-grad quantized FP8 per-row matrices (zero full fp32 init spikes!)
+        self.W_in: QuantizedSynapseMatrix = self._init_w_in_blockwise(device)
+        self._clock_association = clock_association
+        self.W_rec = self._init_w_rec_blockwise(device) if clock_association is None else None
         if device.type == "cuda":
             torch.cuda.empty_cache()
 
@@ -120,24 +110,52 @@ class BiologicalAssociativeCortex(nn.Module):
         self.last_prediction_error: float = 0.0
         self.total_local_updates: int = 0
 
+    @torch.no_grad()
+    def _init_w_in_blockwise(self, device: torch.device, block_rows: int = 2048) -> QuantizedSynapseMatrix:
+        qmat = QuantizedSynapseMatrix.empty(self.num_neurons, self.sensory_dim, device=device, mode=self.bio_synapse_mode)
+        for r0 in range(0, self.num_neurons, block_rows):
+            r1 = min(self.num_neurons, r0 + block_rows)
+            idx = torch.arange(r0, r1, device=device, dtype=torch.long)
+            blk = F.normalize(torch.randn(r1 - r0, self.sensory_dim, device=device, dtype=torch.float32), dim=-1) * 0.25
+            qmat.set_rows(idx, blk, stochastic=False)
+        return qmat
+
+    @torch.no_grad()
+    def _init_w_rec_blockwise(self, device: torch.device, block_rows: int = 2048) -> QuantizedSynapseMatrix:
+        qmat = QuantizedSynapseMatrix.empty(self.num_neurons, self.num_neurons, device=device, mode=self.bio_synapse_mode)
+        for r0 in range(0, self.num_neurons, block_rows):
+            r1 = min(self.num_neurons, r0 + block_rows)
+            idx = torch.arange(r0, r1, device=device, dtype=torch.long)
+            blk = torch.randn(r1 - r0, self.num_neurons, device=device, dtype=torch.float32) * 0.02
+            blk.mul_((torch.rand(r1 - r0, self.num_neurons, device=device) < 0.08).float())
+            local_diag = torch.arange(r1 - r0, device=device)
+            blk[local_diag, local_diag + r0] = 0.0
+            qmat.set_rows(idx, blk, stochastic=False)
+        qmat.fill_diagonal_(0.0)
+        return qmat
+
     def to(self, *args: Any, **kwargs: Any) -> "BiologicalAssociativeCortex":
         res = super().to(*args, **kwargs)
-        target_dev = self.W_in.device
+        target_dev = self.threshold.device
+        self.device = target_dev
+        if hasattr(self, "W_in") and self.W_in is not None and self.W_in.device != target_dev:
+            self.W_in = self.W_in.to(device=target_dev)
         if hasattr(self, "W_rec") and self.W_rec is not None and self.W_rec.device != target_dev:
             self.W_rec = self.W_rec.to(device=target_dev)
         return res
 
     def total_parameters(self) -> int:
-        return int(self.W_in.numel() + self.W_rec.numel() + self.threshold.numel())
+        return int(self.W_in.numel() + (self.W_rec.numel() if self.W_rec is not None else 0)
+                   + self.threshold.numel())
 
     def active_synapses_count(self) -> int:
-        return self.W_rec.count_nonzero()
+        return self.W_rec.count_nonzero() if self.W_rec is not None else 0
 
     def synapse_memory_bytes(self) -> int:
-        return self.W_rec.nbytes()
+        return self.W_in.nbytes() + (self.W_rec.nbytes() if self.W_rec is not None else 0)
 
     def synapse_memory_mb(self) -> float:
-        return round(self.W_rec.nbytes() / (1024.0 * 1024.0), 3)
+        return round(self.synapse_memory_bytes() / (1024.0 * 1024.0), 3)
 
     @torch.no_grad()
     def reset_synaptic_weights(self) -> None:
@@ -145,15 +163,9 @@ class BiologicalAssociativeCortex(nn.Module):
         Reset stale local cortical weights (W_in, W_rec, threshold) after heavy Wernicke
         pre-training so the associative cortex re-aligns cleanly with the new Wernicke SDR space.
         """
-        w_in = torch.randn(self.num_neurons, self.sensory_dim, device=self.device, dtype=torch.float32)
-        self.W_in.copy_((F.normalize(w_in, dim=-1) * 0.25).to(dtype=self.W_in.dtype))
-        w_rec = torch.randn(self.num_neurons, self.num_neurons, device=self.device, dtype=torch.float32) * 0.02
-        sparse_mask = (torch.rand_like(w_rec) < 0.08).float()
-        w_rec.mul_(sparse_mask)
-        w_rec.fill_diagonal_(0.0)
-        self.W_rec.copy_(w_rec)
-        self.W_rec.fill_diagonal_(0.0)
-        del w_in, w_rec, sparse_mask
+        self.W_in = self._init_w_in_blockwise(self.device)
+        if self._clock_association is None:
+            self.W_rec = self._init_w_rec_blockwise(self.device)
         if self.device.type == "cuda":
             torch.cuda.empty_cache()
         self.threshold.zero_()
@@ -353,9 +365,18 @@ class BiologicalAssociativeCortex(nn.Module):
         hop_max_w = max(0.15, min(0.50, float(getattr(self.cfg, "cortex_hopfield_weight", 0.35))))
         base_u_w = max(0.20, 1.0 - rec_w - wm_w)
 
-        # Bottom-up sensory drive via local W_in in native weight_dtype (bfloat16 Tensor Cores on GPU!)
-        w_dt = self.W_in.dtype
-        drive_in = F.normalize((s_flat.to(dtype=w_dt) @ self.W_in.T).float(), dim=-1, eps=1e-6)
+        # Bottom-up sensory drive via local FP8 W_in (zero full fp32 copy!)
+        w_dt = self.weight_dtype
+        drive_in = F.normalize(self.W_in.matmul_right_t(s_flat), dim=-1, eps=1e-6)
+        if self._clock_association is not None and living_assoc_vec is None:
+            living_assoc_vec = self._clock_association()
+        if self.W_rec is None:
+            if living_assoc_vec is not None and living_assoc_vec.numel():
+                clock_columns = self.project_living_to_columns(living_assoc_vec, batch_size=b)
+                clock_drive = F.normalize(
+                    self.W_in.matmul_right_t(clock_columns.flatten(1)), dim=-1, eps=1e-6
+                )
+                drive_in = F.normalize(drive_in + clock_drive, dim=-1, eps=1e-6)
         init_act = base_u_w * u + rec_w * drive_in - self.threshold.unsqueeze(0)
         if wm_vec is not None:
             init_act = init_act + wm_w * wm_vec
@@ -378,7 +399,10 @@ class BiologicalAssociativeCortex(nn.Module):
 
         for step_i in range(n_steps):
             # Native Blackwell FP8 Tensor Core / blockwise BF16 matmul (zero full fp32 copy!)
-            h_rec = F.normalize(self.W_rec.matmul_right_t(z), dim=-1, eps=1e-6)
+            h_rec = (
+                F.normalize(self.W_rec.matmul_right_t(z), dim=-1, eps=1e-6)
+                if self.W_rec is not None else drive_in
+            )
 
             if e_qmat is not None or e_mat is not None:
                 if e_qmat is not None:
@@ -434,7 +458,7 @@ class BiologicalAssociativeCortex(nn.Module):
 
         # Expand stable attractor z* [B, N] to 16 active cortical columns Z* [B, 16, D]
         z_pc_cols = F.normalize(
-            (z.to(dtype=w_dt) @ self.W_in).float().view(b, self.num_columns, self.column_dim),
+            self.W_in.matmul_left(z).view(b, self.num_columns, self.column_dim),
             dim=-1,
             eps=1e-6,
         )
@@ -445,7 +469,7 @@ class BiologicalAssociativeCortex(nn.Module):
             raw_cols = z_pc_cols
 
         # Direct adaptive projection from LivingBrainEngine (state_assoc + top-3 M2 traces) into Z* (zero .item() sync!)
-        if living_assoc_vec is not None and living_assoc_vec.numel() > 0 and living_blend > 0.0:
+        if self.W_rec is not None and living_assoc_vec is not None and living_assoc_vec.numel() > 0 and living_blend > 0.0:
             v_norm = living_assoc_vec.detach().float().norm()
             has_v = (v_norm > 1e-6).to(dtype=raw_cols.dtype)
             living_cols = self.project_living_to_columns(living_assoc_vec, batch_size=b)
@@ -472,7 +496,7 @@ class BiologicalAssociativeCortex(nn.Module):
                 ).float()
             else:
                 rec_raw = F.normalize(
-                    (last_h_hop.to(dtype=w_dt) @ self.W_in).float().view(b, self.num_columns, self.column_dim),
+                    self.W_in.matmul_left(last_h_hop).view(b, self.num_columns, self.column_dim),
                     dim=-1,
                     eps=1e-6,
                 )
@@ -537,8 +561,7 @@ class BiologicalAssociativeCortex(nn.Module):
         err_start_t: torch.Tensor | None = None
         err_end_t: torch.Tensor | None = None
         n_steps = max(1, int(steps))
-        # Accumulate W_in Predictive Coding in fp32 and update W_rec blockwise in FP8 with stochastic rounding!
-        w_in_f = self.W_in.float()
+        eff_pc_lr = float(self.cfg.pc_lr) * (float(self.num_neurons) / float(max(1, self.sdr_k))) * 0.15
 
         for step_i in range(n_steps):
             if noise_std > 0.0 and step_i > 0:
@@ -547,34 +570,34 @@ class BiologicalAssociativeCortex(nn.Module):
             else:
                 z = z_base
 
-            # 1) Predictive Coding: local reconstruction s_hat = z @ W_in, error = s - s_hat
-            s_hat = z @ w_in_f  # [B, 16*D]
+            # 1) Blockwise Predictive Coding on FP8 W_in (zero full 16384x16384 fp32 copy!)
+            s_hat = self.W_in.matmul_left(z)  # [B, 16*D]
             err = s_flat - s_hat
             mse_t = err.pow(2).mean()
             if step_i == 0:
                 err_start_t = mse_t
             err_end_t = mse_t
 
-            # Local Hebbian/Predictive delta: dW_in = (z^T @ err) / B with safe row-norm ceiling
-            dw_in = (z.T @ err) / float(b)
-            eff_pc_lr = float(self.cfg.pc_lr) * (float(self.num_neurons) / float(max(1, self.sdr_k))) * 0.15
-            w_in_f.add_(dw_in * eff_pc_lr)
-            row_norms = w_in_f.norm(dim=-1, keepdim=True).clamp(min=1e-6)
-            scale = torch.clamp(2.5 / row_norms, max=1.0)
-            w_in_f.mul_(scale)
-
-            # 2) Blockwise Local Hebbian plasticity on FP8 W_rec (zero full 12288x12288 fp32 copy!)
-            self.W_rec.hebbian_update_from_sdr(
-                z,
-                lr=float(self.cfg.hebb_lr),
-                decay=float(self.cfg.hebb_decay),
-                clamp_min=-1.0,
-                clamp_max=1.0,
-                zero_diag=True,
+            self.W_in.predictive_coding_update_rows(
+                z=z,
+                err=err,
+                lr=eff_pc_lr,
+                max_row_norm=2.5,
             )
 
+            # 2) Blockwise Local Hebbian plasticity on FP8 W_rec (zero full fp32 copy!)
+            if self.W_rec is not None:
+                self.W_rec.hebbian_update_from_sdr(
+                    z,
+                    lr=float(self.cfg.hebb_lr),
+                    decay=float(self.cfg.hebb_decay),
+                    clamp_min=-1.0,
+                    clamp_max=1.0,
+                    zero_diag=True,
+                )
+
             # 3) Homeostatic threshold plasticity — strictly bounded to a small fraction (~15%) of
-            #    an active k-WTA neuron's amplitude (1/sqrt(sdr_k) ~= 0.039) so homeostasis gently
+            #    an active k-WTA neuron's amplitude (1/sqrt(sdr_k)) so homeostasis gently
             #    breaks ties without EVER overpowering the user's sensory SDR `u`!
             fired = (z > 0).float().mean(dim=0)
             self.avg_activity.mul_(0.90).add_(0.10 * fired)
@@ -583,9 +606,8 @@ class BiologicalAssociativeCortex(nn.Module):
             self.threshold.clamp_(-thr_cap, thr_cap)
             self.total_local_updates += 1
 
-        self.W_in.copy_(w_in_f.to(dtype=self.W_in.dtype))
         # Re-evaluate final clean reconstruction error after the last update (single sync at end)
-        final_err_t = (s_flat - (z_base @ w_in_f)).pow(2).mean()
+        final_err_t = (s_flat - self.W_in.matmul_left(z_base)).pow(2).mean()
         err_start = float(err_start_t.item()) if err_start_t is not None else 0.0
         err_end_raw = float(err_end_t.item()) if err_end_t is not None else 0.0
         final_err = float(final_err_t.item())
@@ -612,6 +634,8 @@ class BiologicalAssociativeCortex(nn.Module):
         """
         factor = float(downscale if downscale is not None else self.cfg.shy_downscale)
         eps = float(prune_eps if prune_eps is not None else self.cfg.shy_prune_eps)
+        if self.W_rec is None:
+            return {"pruned_synapses": 0, "active_synapses": 0}
         return self.W_rec.apply_shy_prune(downscale=factor, eps=eps, zero_diag=True)
 
     @torch.no_grad()
@@ -620,24 +644,32 @@ class BiologicalAssociativeCortex(nn.Module):
         max_nodes: int = 52,
         max_edges: int = 85,
         engram_bank: torch.Tensor | None = None,
+        *,
+        clock_graph: tuple[QuantizedSynapseMatrix, torch.Tensor, torch.Tensor] | None = None,
     ) -> dict[str, Any]:
         """
         Project the real strongest recurrent synapses from W_rec (post-SHY) and neurons active
         after the last k-WTA onto 2D via GPU SVD/PCA for live visualization in static/index.html.
         """
-        n_total = self.num_neurons
+        recurrent, activity, threshold = (
+            clock_graph if clock_graph is not None
+            else (self.W_rec, self.last_active_sdr, self.threshold)
+        )
+        n_total = activity.numel()
 
         # Select top active neurons from last k-WTA + neurons with strongest total recurrent weight
-        active_mask = self.last_active_sdr > 0
+        active_mask = activity > 0
         active_indices = torch.nonzero(active_mask, as_tuple=False).squeeze(-1)
         if active_indices.numel() > 0:
-            active_vals = self.last_active_sdr[active_indices]
+            active_vals = activity[active_indices]
             order = torch.argsort(active_vals, descending=True)
             chosen_active = active_indices[order[: min(22, active_indices.numel())]].tolist()
         else:
             chosen_active = []
 
-        neuron_strength = self.W_rec.row_col_abs_sum()
+        neuron_strength = (
+            recurrent.row_col_abs_sum() if recurrent is not None else self.avg_activity
+        )
         top_hubs = torch.topk(neuron_strength, k=min(max_nodes, n_total)).indices.tolist()
 
         selected: list[int] = []
@@ -652,12 +684,15 @@ class BiologicalAssociativeCortex(nn.Module):
         if not selected:
             return {"nodes": [], "edges": []}
 
-        cur_dev = self.W_rec.device
+        cur_dev = neuron_strength.device
         sel_t = torch.tensor(selected, dtype=torch.long, device=cur_dev)
-        sub_w = self.W_rec.select_submatrix(sel_t, sel_t)  # [K, K]
+        sub_w = (
+            recurrent.select_submatrix(sel_t, sel_t)
+            if recurrent is not None else neuron_strength.new_zeros((len(selected), len(selected)))
+        )
         # Build feature matrix from synaptic profiles + engram affinity if available
-        w_in_idx = sel_t if self.W_in.device == cur_dev else sel_t.to(self.W_in.device)
-        feats = self.W_in.index_select(0, w_in_idx).to(device=cur_dev, dtype=torch.float32)  # [K, sensory_dim]
+        feature_matrix = clock_graph[0] if clock_graph is not None else self.W_in
+        feats = feature_matrix.dequant_rows(sel_t.to(feature_matrix.device)).to(device=cur_dev)
         if engram_bank is not None and engram_bank.numel() > 0:
             if isinstance(engram_bank, QuantizedSynapseMatrix):
                 m_eb = engram_bank.shape[0]
@@ -736,8 +771,8 @@ class BiologicalAssociativeCortex(nn.Module):
 
         nodes: list[dict[str, Any]] = []
         for i, n_idx in enumerate(selected):
-            act_val = float(self.last_active_sdr[n_idx].item())
-            thr_val = float(self.threshold[n_idx].item())
+            act_val = float(activity[n_idx].item())
+            thr_val = float(threshold[n_idx].item())
             nodes.append(
                 {
                     "id": f"N{n_idx:04d}",
@@ -760,8 +795,8 @@ class BiologicalAssociativeCortex(nn.Module):
             "sensory_dim": self.sensory_dim,
             "sdr_k": self.sdr_k,
             "bio_synapse_mode": self.bio_synapse_mode,
-            "W_in": self.W_in.detach().cpu().to(torch.bfloat16),
-            "W_rec": self.W_rec.export_state(),
+            "W_in": self.W_in.export_state(),
+            "W_rec": self.W_rec.export_state() if self.W_rec is not None else None,
             "threshold": self.threshold.detach().cpu().float(),
             "avg_activity": self.avg_activity.detach().cpu().float(),
             "last_active_sdr": self.last_active_sdr.detach().cpu().to(torch.bfloat16),
@@ -772,14 +807,21 @@ class BiologicalAssociativeCortex(nn.Module):
     def import_state(self, state: dict[str, Any]) -> None:
         if state.get("num_neurons") != self.num_neurons or state.get("sensory_dim") != self.sensory_dim:
             raise ValueError("Incompatible BiologicalAssociativeCortex dimensions in checkpoint")
-        self.W_in.copy_(state["W_in"].to(device=self.device, dtype=self.W_in.dtype))
-        # Seamlessly migrate both FP8/INT8 state dicts AND legacy bf16/fp32 W_rec tensors to FP8!
-        self.W_rec = QuantizedSynapseMatrix.from_state(
-            state["W_rec"],
+        self.W_in = QuantizedSynapseMatrix.from_state(
+            state["W_in"],
             device=self.device,
             mode=self.bio_synapse_mode,
         )
-        self.W_rec.fill_diagonal_(0.0)
+        # Seamlessly migrate both FP8/INT8 state dicts AND legacy bf16/fp32 W_rec tensors to FP8!
+        if self._clock_association is None:
+            saved_recurrence = state.get("W_rec")
+            if saved_recurrence is None:
+                self.W_rec = self._init_w_rec_blockwise(self.device)
+            else:
+                self.W_rec = QuantizedSynapseMatrix.from_state(
+                    saved_recurrence, device=self.device, mode=self.bio_synapse_mode
+                )
+                self.W_rec.fill_diagonal_(0.0)
         thr_cap = min(0.006, 0.15 / math.sqrt(float(max(1, self.sdr_k))))
         self.threshold.copy_(
             state["threshold"].to(device=self.device, dtype=torch.float32).clamp(-thr_cap, thr_cap)

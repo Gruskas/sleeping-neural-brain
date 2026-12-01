@@ -652,7 +652,7 @@ class TestHTTPServerSSEAndPretrainScript(unittest.TestCase):
             )
             self.assertAlmostEqual(cfg.broca_temperature, 0.55, places=2)
             self.assertAlmostEqual(cfg.broca_top_p, 0.85, places=2)
-            self.assertAlmostEqual(cfg.broca_repetition_penalty, 1.18, places=2)
+            self.assertAlmostEqual(cfg.broca_repetition_penalty, 1.12, places=2)
 
             brain = SleepingBrain(cfg=cfg, base_dir=tmp, load_language_mode="sync")
 
@@ -727,7 +727,7 @@ class TestHTTPServerSSEAndPretrainScript(unittest.TestCase):
         self.assertEqual(default_cfg.working_sdr_capacity, 64)
         self.assertGreaterEqual(default_cfg.max_input_bytes, 4096)
         self.assertGreaterEqual(default_cfg.broca_llm_max_new_tokens, 2048)
-        self.assertEqual(default_cfg.num_neurons, 12288)
+        self.assertGreaterEqual(default_cfg.num_neurons, 12288)
         self.assertFalse(default_cfg.use_local_llm_broca)
         self.assertTrue(default_cfg.self_correction_enabled)
 

@@ -9,6 +9,7 @@ __pycache__/
 
 # C++ / CUDA native build artifacts
 brain/csrc/build/
+brain/csrc/build*/
 *.pyd
 *.so
 *.obj

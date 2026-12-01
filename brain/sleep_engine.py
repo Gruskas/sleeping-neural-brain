@@ -34,6 +34,7 @@ class SleepReport:
     prediction_error_end: float = 0.0
     sdr_sparsity_pct: float = 4.0
     pruned_synapses: int = 0
+    rewired_synapses: int = 0
     active_synapses: int = 0
     attractor_steps: int = 4
     broca_loss_start: float = 0.0
@@ -131,6 +132,12 @@ class SleepEngine:
                 batch_size=self.cfg.nrem_replay_batch_size,
                 fresh_ratio=0.30,
             )
+            if hasattr(self.hippocampus, "circuit") and len(self.hippocampus.circuit) > 0:
+                swr_batch = self.hippocampus.circuit.sample_swr_replay(
+                    batch_size=max(4, self.cfg.nrem_replay_batch_size // 4)
+                )
+                if swr_batch.shape[0] > 0 and swr_batch.shape[1] == self.cfg.num_neurons:
+                    replay_batch = torch.cat([replay_batch, swr_batch], dim=0) if replay_batch.shape[0] > 0 else swr_batch
             if replay_batch.shape[0] > 0:
                 if self.language_cortex is not None:
                     with torch.no_grad():
@@ -138,7 +145,7 @@ class SleepEngine:
                             replay_batch.to(device=self.device, dtype=torch.float32)
                         )
                 else:
-                    target_cols = (replay_batch @ self.cortex.W_in).view(
+                    target_cols = self.cortex.W_in.matmul_left(replay_batch).view(
                         replay_batch.shape[0], self.cfg.num_columns, self.cfg.column_dim
                     )
                 pc_stats = self.cortex.learn_local(
@@ -157,7 +164,7 @@ class SleepEngine:
                 downscale=self.cfg.shy_downscale,
                 prune_eps=self.cfg.shy_prune_eps,
             )
-            report.pruned_synapses = int(shy_stats["pruned_synapses"])
+            report.pruned_synapses = max(0, int(shy_stats["pruned_synapses"]))
             report.active_synapses = int(shy_stats["active_synapses"])
 
         # Optional short Broca denoising autoencoder refinement (outside state_lock)
@@ -273,7 +280,7 @@ class SleepEngine:
         if sdr_to_col is not None:
             s_seed = sdr_to_col(z_seed)
         else:
-            s_seed = (z_seed @ self.cortex.W_in).view(b_rem, self.cfg.num_columns, self.cfg.column_dim)
+            s_seed = self.cortex.W_in.matmul_left(z_seed).view(b_rem, self.cfg.num_columns, self.cfg.column_dim)
 
         thought = self.cortex.perceive_and_think(
             sensory_columns=s_seed,

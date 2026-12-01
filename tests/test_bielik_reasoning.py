@@ -283,12 +283,17 @@ class TestBielikReasoning(unittest.TestCase):
                 self.assertTrue(payload["ok"])
                 self.assertTrue(payload["started"])
                 self.assertEqual(payload["existing_reasoning"], 4)
-                # Wait briefly for background training thread to finish before tempdir cleanup
-                for _ in range(100):
-                    if not brain.study_state.get("active"):
+                # Wait for background training thread to finish cleanly before tempdir cleanup
+                for _ in range(400):
+                    if not brain.study_state.get("active") and brain._active_op is None:
                         break
                     threading.Event().wait(0.05)
             finally:
+                brain.shutdown()
+                for _ in range(100):
+                    if not brain.study_state.get("active") and brain._active_op is None:
+                        break
+                    threading.Event().wait(0.05)
                 srv.shutdown()
                 srv.server_close()
 

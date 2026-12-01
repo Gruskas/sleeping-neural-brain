@@ -28,23 +28,27 @@ def amp_autocast(device: torch.device):
 
 
 def maybe_compile_module(module: nn.Module, enabled: bool) -> nn.Module:
-    """Optionally apply torch.compile(mode='reduce-overhead') with safe Windows/eager fallback."""
-    if not enabled:
+    """Optionally apply torch.compile(mode='default', dynamic=True) — safe with variable shapes & inference CUDA Graphs."""
+    if not enabled or not hasattr(torch, "compile"):
         return module
     try:
-        return torch.compile(module, mode="reduce-overhead")
+        import importlib.util
+        if torch.cuda.is_available() and importlib.util.find_spec("triton") is None:
+            return module
+        return torch.compile(module, mode="default", dynamic=True)
     except Exception:
         return module
 
 
 def configure_torch_backend() -> None:
-    """Enable TensorFloat32, cuDNN autotuning, and high matmul precision for Blackwell / RTX 5080."""
+    """Enable TensorFloat32 and high matmul precision for Blackwell / RTX 5080 (variable-len Conv1D safe)."""
     try:
         torch.set_float32_matmul_precision("high")
         if torch.cuda.is_available():
             torch.backends.cuda.matmul.allow_tf32 = True
             torch.backends.cudnn.allow_tf32 = True
-            torch.backends.cudnn.benchmark = True
+            # Variable-length byte sequences stall ~940ms/shape under cuDNN Conv1D autotune on SM 12.0!
+            torch.backends.cudnn.benchmark = False
     except Exception:
         pass
 
@@ -340,11 +344,17 @@ class WernickeByteCortex(nn.Module):
         self.sdr_expand_in = nn.Linear(cfg.num_neurons, 512, bias=False)
         self.sdr_expand_norm = RMSNorm(512)
         self.sdr_expand_out = nn.Linear(512, cfg.num_columns * cfg.column_dim, bias=False)
-        # Fixed orthogonal residual basis so Z* can NEVER collapse to rank-1 during long pre-training
-        orth_basis = torch.randn(cfg.num_neurons, cfg.num_columns * cfg.column_dim, generator=gen) * (
-            1.0 / math.sqrt(float(cfg.sdr_k))
+        # Factored fixed orthogonal residual basis (32 MB vs 512 MB dense at 16384x16384!)
+        # so Z* can NEVER collapse to rank-1 during long pre-training while saving 480 MB VRAM
+        orth_rank = min(512, cfg.num_neurons, cfg.num_columns * cfg.column_dim)
+        orth_a = torch.randn(cfg.num_neurons, orth_rank, generator=gen) * (
+            1.0 / math.sqrt(float(max(1, cfg.sdr_k)))
         )
-        self.register_buffer("sdr_orth_basis", orth_basis.to(torch.bfloat16))
+        orth_b = torch.randn(orth_rank, cfg.num_columns * cfg.column_dim, generator=gen) * (
+            1.0 / math.sqrt(float(max(1, orth_rank)))
+        )
+        self.register_buffer("sdr_orth_a", orth_a.to(torch.bfloat16))
+        self.register_buffer("sdr_orth_b", orth_b.to(torch.bfloat16))
         self.sdr_col_norm = RMSNorm(cfg.column_dim)
 
     def _get_rope(self, seq_len: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
@@ -381,35 +391,26 @@ class WernickeByteCortex(nn.Module):
             h = torch.tanh(self.sdr_expand_norm(exp_in))
             learned_cols = self.sdr_expand_out(h).view(b, self.num_columns, self.column_dim)
 
-            orth_dtype = self.sdr_orth_basis.dtype if (sdr.device.type == "cuda" and self.sdr_orth_basis.dtype == torch.bfloat16) else sdr.dtype
-            orth_basis_d = self.sdr_orth_basis if self.sdr_orth_basis.dtype == orth_dtype else self.sdr_orth_basis.to(dtype=orth_dtype)
-            chunk_b = 8
-            if b <= chunk_b:
-                orth_sel = orth_basis_d.index_select(0, flat_idx).view(b, k, -1)
-                orth_flat = torch.bmm(active_values.to(device=sdr.device, dtype=orth_dtype).unsqueeze(1), orth_sel).squeeze(1)
-            else:
-                chunks: list[torch.Tensor] = []
-                for s in range(0, b, chunk_b):
-                    e = min(b, s + chunk_b)
-                    cb = e - s
-                    f_c = idx_long[s:e].reshape(-1)
-                    o_sel = orth_basis_d.index_select(0, f_c).view(cb, k, -1)
-                    v_c = active_values[s:e].to(device=sdr.device, dtype=orth_dtype).unsqueeze(1)
-                    chunks.append(torch.bmm(v_c, o_sel).squeeze(1))
-                orth_flat = torch.cat(chunks, dim=0)
+            orth_dtype = self.sdr_orth_a.dtype if (sdr.device.type == "cuda" and self.sdr_orth_a.dtype == torch.bfloat16) else sdr.dtype
+            oa_d = self.sdr_orth_a if self.sdr_orth_a.dtype == orth_dtype else self.sdr_orth_a.to(dtype=orth_dtype)
+            ob_d = self.sdr_orth_b if self.sdr_orth_b.dtype == orth_dtype else self.sdr_orth_b.to(dtype=orth_dtype)
+            oa_sel = oa_d.index_select(0, flat_idx).view(b, k, -1)
+            orth_mid = torch.bmm(active_values.to(device=sdr.device, dtype=orth_dtype).unsqueeze(1), oa_sel).squeeze(1)
+            orth_flat = orth_mid @ ob_d
             orth_cols = orth_flat.to(dtype=learned_cols.dtype).view(b, self.num_columns, self.column_dim)
             return self.sdr_col_norm(0.65 * learned_cols + 0.65 * orth_cols)
 
         sdr_in = sdr if sdr.dtype == self.sdr_expand_in.weight.dtype else sdr.to(dtype=self.sdr_expand_in.weight.dtype)
         h = torch.tanh(self.sdr_expand_norm(self.sdr_expand_in(sdr_in)))
         learned_cols = self.sdr_expand_out(h).view(b, self.num_columns, self.column_dim)
-        if sdr.device.type == "cuda" and self.sdr_orth_basis.dtype == torch.bfloat16:
-            # Avoid allocating/copying the 600 MB float32 [12288, 12288] basis on every call!
-            orth_cols = (sdr.to(dtype=torch.bfloat16) @ self.sdr_orth_basis).to(dtype=learned_cols.dtype).view(
+        if sdr.device.type == "cuda" and self.sdr_orth_a.dtype == torch.bfloat16:
+            orth_mid = sdr.to(dtype=torch.bfloat16) @ self.sdr_orth_a
+            orth_cols = (orth_mid @ self.sdr_orth_b).to(dtype=learned_cols.dtype).view(
                 b, self.num_columns, self.column_dim
             )
         else:
-            orth_cols = (sdr @ self.sdr_orth_basis.to(dtype=sdr.dtype)).view(b, self.num_columns, self.column_dim)
+            orth_mid = sdr @ self.sdr_orth_a.to(dtype=sdr.dtype)
+            orth_cols = (orth_mid @ self.sdr_orth_b.to(dtype=sdr.dtype)).view(b, self.num_columns, self.column_dim)
         return self.sdr_col_norm(0.65 * learned_cols + 0.65 * orth_cols)
 
     def forward(
@@ -525,11 +526,12 @@ class WernickeByteCortex(nn.Module):
         )
         sparsity_pct = round(100.0 * (top_idx.shape[-1] / float(self.num_neurons)), 2)
 
+        idx_dtype = torch.int16 if self.num_neurons <= 32767 else torch.int32
         return WernickeOutput(
             columns=columns,
             sdr=sdr,
             reconstructed_columns=recon_cols,
-            active_indices=top_idx.to(torch.int16),
+            active_indices=top_idx.to(idx_dtype),
             active_values=top_val.to(torch.bfloat16),
             sparsity_pct=sparsity_pct,
             patch_columns=patch_columns,

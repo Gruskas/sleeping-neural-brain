@@ -186,6 +186,7 @@ class TestBlackwellFP8Synapses(unittest.TestCase):
             broca_ff_dim=128,
             broca_moe_expert_dim=64,
             dmn_enabled=False,
+            living_use_adlif=False,
         )
         cfg_fp8 = BrainConfig(
             language_bootstrap_epochs=0,
@@ -203,6 +204,7 @@ class TestBlackwellFP8Synapses(unittest.TestCase):
             broca_ff_dim=128,
             broca_moe_expert_dim=64,
             dmn_enabled=False,
+            living_use_adlif=False,
         )
         with tempfile.TemporaryDirectory() as tmp:
             old_brain = SleepingBrain(cfg=cfg_legacy, base_dir=tmp, load_language_mode="sync")

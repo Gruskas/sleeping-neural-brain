@@ -1,0 +1,105 @@
+{
+  "phase": "before",
+  "device": "NVIDIA GeForce RTX 5080",
+  "hippocampus": {
+    "batch_500_ms": 3515.21,
+    "circuit_500_mb": 31.987,
+    "circuit_est_50k_mb": 3198.67,
+    "bytes_per_episode": 67081,
+    "recall_50_pct": 100.0,
+    "mean_recall_cos": 1.0
+  },
+  "utf8_encoder": {
+    "encode_500_texts_ms": 6218.1
+  },
+  "cortex": {
+    "standard_fp8": {
+      "ms_per_tick": 29.717,
+      "living_mb": 54.51,
+      "peak_vram_gb": 0.298,
+      "peak_ram_gb": 1.755,
+      "sparsity_pct": {
+        "l1": 1.92,
+        "l2": 2.02,
+        "pfc": 2.24
+      },
+      "exc_fraction": {
+        "l1": 0.8,
+        "l2": 0.8,
+        "pfc": 0.8
+      },
+      "clock_counts": {
+        "Graph_L1_Only": 0,
+        "Graph_L1_L2": 0,
+        "Graph_Full": 0
+      }
+    },
+    "error_gated_fp8": {
+      "ms_per_tick": 22.082,
+      "living_mb": 54.51,
+      "peak_vram_gb": 0.299,
+      "peak_ram_gb": 1.755,
+      "sparsity_pct": {
+        "l1": 1.96,
+        "l2": 2.15,
+        "pfc": 2.96
+      },
+      "exc_fraction": {
+        "l1": 0.8,
+        "l2": 0.8,
+        "pfc": 0.8
+      },
+      "clock_counts": {
+        "Graph_L1_Only": 63,
+        "Graph_L1_L2": 41,
+        "Graph_Full": 31
+      }
+    },
+    "error_gated_int4": {
+      "ms_per_tick": 21.327,
+      "living_mb": 54.51,
+      "peak_vram_gb": 0.299,
+      "peak_ram_gb": 1.7551,
+      "sparsity_pct": {
+        "l1": 1.95,
+        "l2": 2.11,
+        "pfc": 2.99
+      },
+      "exc_fraction": {
+        "l1": 0.8,
+        "l2": 0.8,
+        "pfc": 0.8
+      },
+      "clock_counts": {
+        "Graph_L1_Only": 60,
+        "Graph_L1_L2": 45,
+        "Graph_Full": 30
+      }
+    }
+  },
+  "broca_train": {
+    "samples": 288,
+    "elapsed_sec": 8.427,
+    "samples_per_sec": 34.18,
+    "bytes_per_sec": 1869.1,
+    "loss_start": 3.4982,
+    "loss_end": 3.3859,
+    "steps": null,
+    "peak_vram_gb": 0.1664,
+    "peak_ram_gb": 2.3447
+  },
+  "bio_quality": {
+    "all_core_gates_passed": true,
+    "stage_scores": {
+      "2y": 100.0,
+      "5y": 100.0,
+      "8y": 100.0,
+      "12y": 90.0
+    },
+    "oneshot_recall_pct": 100.0,
+    "d2_nogo_pct": 100.0,
+    "dg_mean_separation": 0.9711,
+    "peak_vram_gb": 0.1664,
+    "peak_ram_gb": 2.3528
+  }
+}

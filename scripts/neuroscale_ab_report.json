@@ -1,0 +1,131 @@
+{
+  "device": "NVIDIA GeForce RTX 5080",
+  "profiles": {
+    "PROFILE_COMPACT": {
+      "profile": "PROFILE_COMPACT",
+      "valid": true,
+      "hard_limits_ok": true,
+      "hardware_fits": true,
+      "gpu_total_vram_gb": 17.07,
+      "sys_total_ram_gb": 34.26,
+      "sys_avail_ram_gb": 18.98,
+      "profile_max_vram_gb": 4.5,
+      "profile_max_ram_gb": 5.0,
+      "profile_max_pinned_gb": 2.0
+    },
+    "PROFILE_STANDARD_5080": {
+      "profile": "PROFILE_STANDARD_5080",
+      "valid": true,
+      "hard_limits_ok": true,
+      "hardware_fits": true,
+      "gpu_total_vram_gb": 17.07,
+      "sys_total_ram_gb": 34.26,
+      "sys_avail_ram_gb": 18.98,
+      "profile_max_vram_gb": 11.0,
+      "profile_max_ram_gb": 11.5,
+      "profile_max_pinned_gb": 7.0
+    },
+    "PROFILE_MAX_5080_16G": {
+      "profile": "PROFILE_MAX_5080_16G",
+      "valid": true,
+      "hard_limits_ok": true,
+      "hardware_fits": true,
+      "gpu_total_vram_gb": 17.07,
+      "sys_total_ram_gb": 34.26,
+      "sys_avail_ram_gb": 18.98,
+      "profile_max_vram_gb": 13.8,
+      "profile_max_ram_gb": 15.5,
+      "profile_max_pinned_gb": 10.5
+    }
+  },
+  "throughput": {
+    "sizes": [
+      4096,
+      4096,
+      2048
+    ],
+    "ms_per_tick_before": 33.988,
+    "ms_per_tick_after": 26.711,
+    "tick_speedup_x": 1.27,
+    "peak_vram_gb_before": 0.289,
+    "peak_vram_gb_after": 0.299,
+    "eff_synapses_per_sec_before": 1480860018,
+    "eff_synapses_per_sec_after": 1884334619,
+    "kernel_16k_dale_dense_ms": 7.448,
+    "kernel_16k_event_fp8_ms": 0.361,
+    "kernel_16k_event_int4_ms": 0.363,
+    "kernel_16k_speedup_x": 20.6,
+    "int4_bytes_per_synapse": 0.625
+  },
+  "bpc_10k": {
+    "steps": 10000,
+    "bpc_before_fp8": 3.3687,
+    "bpc_after_int4_sr": 3.117,
+    "delta_pct": -7.471
+  },
+  "episodic_1000": {
+    "facts": 1000,
+    "oneshot_recall_pct": 100.0,
+    "dg_weight_bytes": 0,
+    "pager_hit_rate_pct": 99.9,
+    "pager_cold_pages": 1000
+  },
+  "stage_gates_ab": {
+    "before": {
+      "all_passed": true,
+      "scores": {
+        "2y": 100.0,
+        "5y": 100.0,
+        "8y": 100.0,
+        "12y": 95.0
+      },
+      "passed": {
+        "2y": true,
+        "5y": true,
+        "8y": true,
+        "12y": true
+      }
+    },
+    "after": {
+      "all_passed": true,
+      "scores": {
+        "2y": 100.0,
+        "5y": 100.0,
+        "8y": 100.0,
+        "12y": 95.0
+      },
+      "passed": {
+        "2y": true,
+        "5y": true,
+        "8y": true,
+        "12y": true
+      }
+    }
+  },
+  "endurance_100k": {
+    "ticks": 100000,
+    "elapsed_sec": 344.42,
+    "ms_per_tick": 3.4442,
+    "mean_rates": {
+      "l1": 0.04,
+      "l2": 0.04,
+      "pfc": 0.04
+    },
+    "dead_windows": 0,
+    "epilepsy_windows": 0,
+    "all_state_finite": true,
+    "vram_at_10k_gb": 0.036,
+    "vram_at_100k_gb": 0.036,
+    "peak_vram_gb": 0.036,
+    "ram_at_10k_gb": 1.771,
+    "ram_at_100k_gb": 1.771,
+    "peak_ram_gb": 1.772,
+    "within_hard_limits": true,
+    "clock_modes": {
+      "Graph_L1_Only": 427,
+      "Graph_L1_L2": 87073,
+      "Graph_Full": 12500
+    },
+    "passed": true
+  }
+}

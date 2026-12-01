@@ -1,0 +1,65 @@
+{
+  "ticks": 3000,
+  "device": "cuda",
+  "sizes": {
+    "l1": 4096,
+    "l2": 4096,
+    "pfc": 2048
+  },
+  "ms_per_tick": 31.888,
+  "mean_rate": {
+    "l1": 0.0411,
+    "l2": 0.0406,
+    "pfc": 0.041
+  },
+  "window_min_rate": {
+    "l1": 0.034,
+    "l2": 0.0388,
+    "pfc": 0.0366
+  },
+  "window_max_rate": {
+    "l1": 0.0471,
+    "l2": 0.0434,
+    "pfc": 0.0447
+  },
+  "tick_max_rate": {
+    "l1": 0.1804,
+    "l2": 0.2163,
+    "pfc": 0.2031
+  },
+  "dead_windows": 0,
+  "epilepsy_windows": 0,
+  "e_rate": {
+    "l1": 0.0411,
+    "l2": 0.0405,
+    "pfc": 0.0409
+  },
+  "i_rate": {
+    "l1": 0.0411,
+    "l2": 0.0406,
+    "pfc": 0.0411
+  },
+  "inhibitory_fraction": {
+    "l1": 0.2,
+    "l2": 0.2,
+    "pfc": 0.2002
+  },
+  "all_state_finite": true,
+  "stimulus_selectivity": {
+    "l1": {
+      "same": 0.899,
+      "different": -0.121
+    },
+    "l2": {
+      "same": 0.773,
+      "different": -0.1069
+    },
+    "pfc": {
+      "same": 0.6319,
+      "different": -0.0796
+    }
+  },
+  "peak_vram_gb": 0.289,
+  "peak_rss_gb": 1.685,
+  "passed": true
+}

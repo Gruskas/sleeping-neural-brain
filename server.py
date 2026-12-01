@@ -2,18 +2,21 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "garbage_collection_threshold:0.8,max_split_size_mb:128")
+os.environ.setdefault(
+    "PYTORCH_CUDA_ALLOC_CONF",
+    "max_split_size_mb:128" if sys.platform == "win32" else "expandable_segments:True",
+)
 
 import torch
 
 from brain.agent import SleepingBrain
-from brain.teacher_distill import load_teacher_dialogues
 
 
 def _json_default(obj: Any) -> Any:
@@ -83,23 +86,6 @@ class BrainServer:
                 parsed = urlparse(self.path)
                 if parsed.path == "/api/state":
                     self._send_json(brain.snapshot())
-                    return
-
-                if parsed.path == "/api/teacher_dialogues":
-                    qs = parse_qs(parsed.query)
-                    try:
-                        limit = max(1, min(500, int(qs.get("limit", ["80"])[0])))
-                    except Exception:
-                        limit = 80
-                    all_pairs = load_teacher_dialogues(brain.state_dir)
-                    shown = all_pairs[-limit:]
-                    self._send_json(
-                        {
-                            "ok": True,
-                            "total": len(all_pairs),
-                            "dialogues": [{"q": q, "a": a} for q, a in shown],
-                        }
-                    )
                     return
 
                 if parsed.path == "/api/export":
@@ -174,19 +160,6 @@ class BrainServer:
                         self._send_json({"ok": True})
                         return
 
-                    if parsed.path == "/api/curriculum":
-                        deep_web = bool(body.get("deep_web", False))
-                        max_topics = int(body.get("max_topics", 12))
-                        res = brain.start_curriculum_async(deep_web=deep_web, max_topics=max_topics)
-                        self._send_json({"ok": True, **res})
-                        return
-
-                    if parsed.path == "/api/train_language":
-                        epochs = int(body.get("epochs", brain.cfg.language_train_epochs))
-                        res = brain.train_language_now(epochs=epochs)
-                        self._send_json({"ok": True, **res})
-                        return
-
                     if parsed.path == "/api/train_parquet":
                         filename = str(body.get("filename", "__ALL__"))
                         max_steps = int(body.get("max_steps", 5000))
@@ -197,18 +170,6 @@ class BrainServer:
                             max_steps=max_steps,
                             batch_size=int(batch_size) if batch_size is not None else None,
                             lr=float(lr) if lr is not None else None,
-                        )
-                        self._send_json({"ok": True, **res})
-                        return
-
-                    if parsed.path == "/api/train_teacher":
-                        num_dialogues = int(body.get("num_dialogues", 80))
-                        train_epochs = int(body.get("train_epochs", 160))
-                        skip_generation = bool(body.get("skip_generation", False))
-                        res = brain.start_teacher_distill_async(
-                            num_dialogues=num_dialogues,
-                            train_epochs=train_epochs,
-                            skip_generation=skip_generation,
                         )
                         self._send_json({"ok": True, **res})
                         return
@@ -234,18 +195,6 @@ class BrainServer:
                     if parsed.path == "/api/training_feed/clear":
                         brain.clear_training_dialogue_feed()
                         self._send_json({"ok": True})
-                        return
-
-                    if parsed.path == "/api/study/continuous":
-                        mins = int(body.get("duration_minutes", 60))
-                        res = brain.start_continuous_learning_async(duration_minutes=mins)
-                        self._send_json({"ok": True, **res})
-                        return
-
-                    if parsed.path == "/api/study/turbo":
-                        count = int(body.get("topics_count", 200))
-                        res = brain.start_turbo_learn_async(topics_count=count)
-                        self._send_json({"ok": True, **res})
                         return
 
                     if parsed.path == "/api/study/course":
@@ -336,6 +285,65 @@ class BrainServer:
                             target_device=str(t_dev) if t_dev is not None else None,
                         )
                         self._send_json({"ok": True, **res})
+                        return
+
+                    if parsed.path == "/api/neuroscale/config":
+                        egc = body.get("use_error_gated_clock")
+                        i4 = body.get("use_int4_synapses")
+                        prof = body.get("neuroscale_profile")
+                        res = brain.set_neuroscale_runtime(
+                            use_error_gated_clock=bool(egc) if egc is not None else None,
+                            use_int4_synapses=bool(i4) if i4 is not None else None,
+                            neuroscale_profile=str(prof) if prof is not None else None,
+                        )
+                        self._send_json({"ok": True, **res})
+                        return
+
+                    if parsed.path == "/api/unified_training":
+                        sync_mode = bool(body.get("sync", False))
+                        if sync_mode:
+                            res = brain.run_unified_training(
+                                mode=str(body.get("mode", "full")),
+                                phases=body.get("phases") if isinstance(body.get("phases"), list) else None,
+                                parquet_steps=max(4, min(50000, int(body.get("parquet_steps", 80)))),
+                                dialogue_epochs=max(1, min(300, int(body.get("dialogue_epochs", 12)))),
+                                use_bielik=bool(body.get("use_bielik", False)),
+                                run_sleep_after_phase=bool(body.get("run_sleep_after_phase", True)),
+                                run_eval_after=bool(body.get("run_eval_after", False)),
+                            )
+                            self._send_json({"ok": True, "started": True, **res})
+                        else:
+                            res = brain.start_unified_training_async(body)
+                            self._send_json({"ok": bool(res.get("started", False)), **res})
+                        return
+
+                    if parsed.path == "/api/eval_30":
+                        res = brain.run_eval_30()
+                        self._send_json({"ok": True, **res})
+                        return
+
+                    if parsed.path == "/api/developmental_stage":
+                        stage = str(body.get("stage", brain.cfg.brain_age_stage))
+                        max_steps = max(8, min(500, int(body.get("max_steps", 60))))
+                        train_broca = bool(body.get("train_broca", True))
+                        broca_epochs = max(1, min(5, int(body.get("broca_epochs", 1))))
+                        sync_mode = bool(body.get("sync", False))
+                        if sync_mode:
+                            res = brain.run_developmental_stage(
+                                stage,
+                                max_steps=max_steps,
+                                train_broca=train_broca,
+                                broca_epochs=broca_epochs,
+                            )
+                            self._send_json({"ok": True, "started": True, **res})
+                        else:
+                            res = brain.start_developmental_stage_async(
+                                stage,
+                                max_steps=max_steps,
+                                train_broca=train_broca,
+                                broca_epochs=broca_epochs,
+                            )
+                            self._send_json({"ok": bool(res.get("started", False)), **res})
                         return
 
                     if parsed.path == "/api/living/stimulate":

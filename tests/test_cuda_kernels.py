@@ -500,6 +500,9 @@ class TestCUDAKernelsAndGraphs(unittest.TestCase):
         self.assertGreater(cos, 0.9999)
 
     def test_rtx5080_benchmarks(self) -> None:
+        import gc as _gc
+        _gc.collect()
+        torch.cuda.empty_cache()
         results: list[tuple[str, float, float, str]] = []
 
         # 1) FP8 Synapse 12288 x 12288 quantize + SHY prune

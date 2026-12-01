@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import random
 import re
 import threading
@@ -10,13 +11,17 @@ from typing import Any, Iterable, Iterator
 import torch
 import torch.nn.functional as F
 
+from . import cuda_ops
 from .config import BrainConfig
+from .cuda_ops import cuda_training_guard
+from .fp8_synapse import QuantizedSynapseMatrix, resolve_bio_synapse_mode
 from .language_trainer import (
     build_denoising_corpus,
     build_dialogue_qa_pairs,
     expand_question_paraphrases,
     split_clean_sentences,
 )
+from .memory_optimizer import BlockwiseAdamW8bit
 from .neural_cortex import BiologicalAssociativeCortex, CortexThought
 from .neural_language import (
     BrocaByteTransformer,
@@ -120,9 +125,19 @@ class LanguageCortex:
         self.device = device
         self.lora_dir = lora_dir
         self._op_lock = threading.RLock()
+        self._weight_dtype = (
+            torch.bfloat16
+            if (
+                bool(getattr(cfg, "use_bf16_weights", True))
+                and device.type == "cuda"
+                and torch.cuda.is_bf16_supported()
+            )
+            else torch.float32
+        )
+        self._fam_syn_mode = resolve_bio_synapse_mode(str(getattr(cfg, "bio_synapse_dtype", "fp8")), device)
 
-        self._wernicke_raw = WernickeByteCortex(cfg).to(device)
-        self._broca_raw = BrocaByteTransformer(cfg).to(device)
+        self._wernicke_raw = WernickeByteCortex(cfg).to(device=device, dtype=self._weight_dtype)
+        self._broca_raw = BrocaByteTransformer(cfg).to(device=device, dtype=self._weight_dtype)
 
         self.wernicke = maybe_compile_module(self._wernicke_raw, cfg.enable_torch_compile)
         self.broca = maybe_compile_module(self._broca_raw, cfg.enable_torch_compile)
@@ -134,9 +149,17 @@ class LanguageCortex:
         self.lora_updates_count: int = 0
         self.core_knowledge_summary: str = ""
         self.status_message: str = ""
-        # Pure GPU bfloat16 Modern Hopfield paraphrase -> canonical question SDR attractor bank
-        self._known_q_sdrs: torch.Tensor = torch.empty((0, cfg.num_neurons), dtype=torch.bfloat16, device=device)
-        self._canonical_q_sdrs: torch.Tensor = torch.empty((0, cfg.num_neurons), dtype=torch.bfloat16, device=device)
+        self.last_train_throughput: dict[str, Any] = {
+            "samples_per_sec": 0.0,
+            "bytes_per_sec": 0.0,
+            "sequence_packing": bool(getattr(cfg, "broca_use_sequence_packing", True)),
+            "pack_ratio": 1.0,
+            "ewc_penalty": 0.0,
+        }
+        # Compact GPU FP8 per-row familiarity SDR bank
+        self._known_q_sdrs: QuantizedSynapseMatrix = QuantizedSynapseMatrix.empty(
+            0, cfg.num_neurons, device=device, mode=self._fam_syn_mode
+        )
         # Rolling Q&A replay pairs learned online so NREM sleep preserves them instead of forgetting
         self._learned_qa_replay: list[tuple[str, str]] = []
         # Pinned identity / rule question keys (lowercase) immune to [-200:] eviction
@@ -170,8 +193,8 @@ class LanguageCortex:
 
     def load_sync(self) -> bool:
         with self._op_lock:
-            self._wernicke_raw.to(self.device)
-            self._broca_raw.to(self.device)
+            self._wernicke_raw.to(device=self.device, dtype=self._weight_dtype)
+            self._broca_raw.to(device=self.device, dtype=self._weight_dtype)
             if self._broca_raw.trained_steps == 0 and self.cfg.language_bootstrap_epochs > 0:
                 boot_corpus = build_denoising_corpus(
                     extra_texts=None,
@@ -187,6 +210,9 @@ class LanguageCortex:
                     early_stop_loss=self.cfg.broca_early_stop_loss,
                     mask_prob=0.16,
                 )
+            gc.collect()
+            if self.device.type == "cuda":
+                torch.cuda.empty_cache()
             self.ready = True
             self.loading = False
             self.load_error = None
@@ -201,14 +227,15 @@ class LanguageCortex:
 
     def reset_models(self) -> None:
         with self._op_lock:
-            self._wernicke_raw = WernickeByteCortex(self.cfg).to(self.device)
-            self._broca_raw = BrocaByteTransformer(self.cfg).to(self.device)
+            self._wernicke_raw = WernickeByteCortex(self.cfg).to(device=self.device, dtype=self._weight_dtype)
+            self._broca_raw = BrocaByteTransformer(self.cfg).to(device=self.device, dtype=self._weight_dtype)
             self.wernicke = maybe_compile_module(self._wernicke_raw, self.cfg.enable_torch_compile)
             self.broca = maybe_compile_module(self._broca_raw, self.cfg.enable_torch_compile)
             self.lora_updates_count = 0
             self.core_knowledge_summary = ""
-            self._known_q_sdrs = torch.empty((0, self.cfg.num_neurons), dtype=torch.bfloat16, device=self.device)
-            self._canonical_q_sdrs = torch.empty((0, self.cfg.num_neurons), dtype=torch.bfloat16, device=self.device)
+            self._known_q_sdrs = QuantizedSynapseMatrix.empty(
+                0, self.cfg.num_neurons, device=self.device, mode=self._fam_syn_mode
+            )
             self._learned_qa_replay = []
             self._pinned_qa_keys = set()
             self._refresh_status()
@@ -219,8 +246,7 @@ class LanguageCortex:
                 "wernicke": self._wernicke_raw.export_state(),
                 "broca": self._broca_raw.export_state(include_peer_banks=include_peer_banks),
                 "lora_updates_count": self.lora_updates_count,
-                "known_q_sdrs": self._known_q_sdrs.detach().cpu(),
-                "canonical_q_sdrs": self._canonical_q_sdrs.detach().cpu(),
+                "known_q_sdrs": self._known_q_sdrs.export_state(),
                 "learned_qa_replay": list(self._learned_qa_replay),
                 "pinned_qa_keys": sorted(self._pinned_qa_keys),
             }
@@ -229,15 +255,27 @@ class LanguageCortex:
         with self._op_lock:
             self._wernicke_raw.import_state(state["wernicke"], device=self.device)
             self._broca_raw.import_state(state["broca"], device=self.device)
+            self._wernicke_raw.to(device=self.device, dtype=self._weight_dtype)
+            self._broca_raw.to(device=self.device, dtype=self._weight_dtype)
             self.lora_updates_count = int(state.get("lora_updates_count", 0))
-            if "known_q_sdrs" in state and isinstance(state["known_q_sdrs"], torch.Tensor):
-                self._known_q_sdrs = state["known_q_sdrs"].to(device=self.device, dtype=torch.bfloat16)
+            raw_known = state.get("known_q_sdrs")
+            if raw_known is not None:
+                try:
+                    loaded_k = QuantizedSynapseMatrix.from_state(raw_known, device=self.device, mode=self._fam_syn_mode)
+                    if loaded_k.shape[1] == self.cfg.num_neurons:
+                        self._known_q_sdrs = loaded_k
+                    else:
+                        self._known_q_sdrs = QuantizedSynapseMatrix.empty(
+                            0, self.cfg.num_neurons, device=self.device, mode=self._fam_syn_mode
+                        )
+                except Exception:
+                    self._known_q_sdrs = QuantizedSynapseMatrix.empty(
+                        0, self.cfg.num_neurons, device=self.device, mode=self._fam_syn_mode
+                    )
             else:
-                self._known_q_sdrs = torch.empty((0, self.cfg.num_neurons), dtype=torch.bfloat16, device=self.device)
-            if "canonical_q_sdrs" in state and isinstance(state["canonical_q_sdrs"], torch.Tensor):
-                self._canonical_q_sdrs = state["canonical_q_sdrs"].to(device=self.device, dtype=torch.bfloat16)
-            else:
-                self._canonical_q_sdrs = torch.empty((0, self.cfg.num_neurons), dtype=torch.bfloat16, device=self.device)
+                self._known_q_sdrs = QuantizedSynapseMatrix.empty(
+                    0, self.cfg.num_neurons, device=self.device, mode=self._fam_syn_mode
+                )
             self._pinned_qa_keys = {
                 str(k).strip().lower() for k in state.get("pinned_qa_keys", []) if str(k).strip()
             }
@@ -248,21 +286,21 @@ class LanguageCortex:
             unpinned_entries = [p for p in raw_replay if p[0].lower() not in self._pinned_qa_keys]
             rem_slots = max(0, 200 - len(pinned_entries))
             self._learned_qa_replay = pinned_entries + (unpinned_entries[-rem_slots:] if rem_slots > 0 else [])
-            if (
-                self._known_q_sdrs.shape[0] == 0
-                or self._canonical_q_sdrs.shape[0] != self._known_q_sdrs.shape[0]
-            ) and self._broca_raw.trained_steps > 0:
+            if self._known_q_sdrs.shape[0] == 0 and self._broca_raw.trained_steps > 0:
                 self.ensure_familiarity_bank(force_rebuild=True)
+            gc.collect()
+            if self.device.type == "cuda":
+                torch.cuda.empty_cache()
             self._refresh_status()
 
     @torch.no_grad()
     def ensure_familiarity_bank(self, force_rebuild: bool = False) -> int:
         """
-        Guarantee the GPU paraphrase -> canonical SDR attractor bank is populated whenever Broca
-        has trained weights, so paraphrase snapping & OOD gating can NEVER silently disable themselves.
+        Guarantee the GPU FP8 paraphrase familiarity SDR bank is populated whenever Broca
+        has trained weights, so familiarity scoring & OOD gating can NEVER silently disable themselves.
         """
         with self._op_lock:
-            if not force_rebuild and self._known_q_sdrs.shape[0] > 0 and self._canonical_q_sdrs.shape[0] == self._known_q_sdrs.shape[0]:
+            if not force_rebuild and self._known_q_sdrs.shape[0] > 0:
                 return int(self._known_q_sdrs.shape[0])
             if self._broca_raw.trained_steps <= 0:
                 return 0
@@ -278,62 +316,77 @@ class LanguageCortex:
     def _register_known_questions(self, questions: list[str], replace: bool = False) -> None:
         """
         Encode canonical trained questions and their natural Polish surface paraphrases into a
-        paired GPU bfloat16 Modern Hopfield attractor bank (`_known_q_sdrs -> _canonical_q_sdrs`).
+        compact GPU FP8 familiarity SDR bank (`_known_q_sdrs`).
         Zero text is retained in the bank — strictly sparse SDR vectors!
         """
-        canon_list: list[str] = []
-        canon_idx_map: dict[str, int] = {}
         variant_texts: list[str] = []
-        variant_to_canon: list[int] = []
         seen_v: set[str] = set()
 
         for raw_q in questions:
             q = (raw_q or "").strip()
             if len(q) < 2 or q.startswith("__"):
                 continue
-            ckey = q.lower()
-            if ckey not in canon_idx_map:
-                canon_idx_map[ckey] = len(canon_list)
-                canon_list.append(q)
-            c_idx = canon_idx_map[ckey]
             for variant in expand_question_paraphrases(q):
                 for v_form in (variant, variant.lower()):
                     if v_form not in seen_v:
                         seen_v.add(v_form)
                         variant_texts.append(v_form)
-                        variant_to_canon.append(c_idx)
 
-        if not variant_texts or not canon_list:
+        if not variant_texts:
             return
 
-        w_canon = self._wernicke_raw.encode_texts(canon_list, device=self.device, batch_size=64)
-        canon_sdrs = F.normalize(w_canon.sdr.float(), dim=-1, eps=1e-6).to(torch.bfloat16)
-
-        w_var = self._wernicke_raw.encode_texts(variant_texts, device=self.device, batch_size=64)
-        var_sdrs = F.normalize(w_var.sdr.float(), dim=-1, eps=1e-6).to(torch.bfloat16)
-        idx_t = torch.tensor(variant_to_canon, dtype=torch.long, device=self.device)
-        mapped_canon = canon_sdrs[idx_t]
-
         max_bank = 6144
+        if len(variant_texts) > max_bank:
+            variant_texts = variant_texts[-max_bank:]
+
+        # Stream mini-batches directly into pre-allocated FP8 rows so peak VRAM stays < 120 MB
+        # (instead of concatenating 6144 full float32 patch_column tensors ~4 GB on GPU!).
+        n_var = len(variant_texts)
+        q_new = QuantizedSynapseMatrix.empty(
+            n_var, self.cfg.num_neurons, device=self.device, mode=self._fam_syn_mode
+        )
+        chunk_bs = 128 if self.device.type == "cuda" else 64
+        for start in range(0, n_var, chunk_bs):
+            end = min(n_var, start + chunk_bs)
+            w_chunk = self._wernicke_raw.encode_texts(
+                variant_texts[start:end], device=self.device, batch_size=chunk_bs
+            )
+            sdrs_chunk = F.normalize(w_chunk.sdr.float(), dim=-1, eps=1e-6)
+            q_chunk = QuantizedSynapseMatrix.from_tensor(
+                sdrs_chunk, mode=self._fam_syn_mode, device=self.device
+            )
+            q_new.data[start:end].copy_(q_chunk.data)
+            if q_new.row_scale is not None and q_chunk.row_scale is not None:
+                q_new.row_scale[start:end].copy_(q_chunk.row_scale)
+            del w_chunk, sdrs_chunk, q_chunk
+
         if replace or self._known_q_sdrs.shape[0] == 0:
-            self._known_q_sdrs = var_sdrs[-max_bank:].contiguous()
-            self._canonical_q_sdrs = mapped_canon[-max_bank:].contiguous()
+            self._known_q_sdrs = q_new
         else:
-            self._known_q_sdrs = torch.cat([self._known_q_sdrs, var_sdrs], dim=0)[-max_bank:].contiguous()
-            self._canonical_q_sdrs = torch.cat([self._canonical_q_sdrs, mapped_canon], dim=0)[-max_bank:].contiguous()
+            combined_data = torch.cat([self._known_q_sdrs.data, q_new.data], dim=0)
+            combined_scale = (
+                torch.cat([self._known_q_sdrs.row_scale, q_new.row_scale], dim=0)
+                if (self._known_q_sdrs.row_scale is not None and q_new.row_scale is not None)
+                else None
+            )
+            if combined_data.shape[0] > max_bank:
+                combined_data = combined_data[-max_bank:].contiguous()
+                if combined_scale is not None:
+                    combined_scale = combined_scale[-max_bank:].contiguous()
+            self._known_q_sdrs = QuantizedSynapseMatrix(
+                combined_data, combined_scale, mode=self._known_q_sdrs.mode
+            )
 
     @torch.no_grad()
     def match_known_attractor(self, query_sdr: torch.Tensor) -> tuple[float, torch.Tensor | None]:
         """
-        Compute continuous familiarity score against the GPU bfloat16 SDR bank WITHOUT
+        Compute continuous familiarity score against the GPU FP8 SDR bank WITHOUT
         overwriting/replacing the input SDR (so novel syntax & word order are always preserved).
         """
         if self._known_q_sdrs.shape[0] == 0:
             return 1.0, None
-        q = F.normalize(query_sdr.to(device=self.device, dtype=torch.float32).reshape(-1), dim=-1, eps=1e-6).to(
-            torch.bfloat16
-        )
-        sims = torch.mv(self._known_q_sdrs, q).float()
+        q = F.normalize(query_sdr.to(device=self.device, dtype=torch.float32).reshape(-1), dim=-1, eps=1e-6)
+        sims = self._known_q_sdrs.matvec(q)
         best_val = sims.max(dim=0).values
         sim_f = round(float(best_val.item()), 4)
         return sim_f, None
@@ -860,7 +913,7 @@ class LanguageCortex:
             steps=eff_steps,
             noise_std=0.0,
             update_last_active=False,
-            hopfield_min_sim=0.85,
+            hopfield_min_sim=0.48,
             working_memory_sdr=working_memory_sdr if working_memory_weight > 0.0 else None,
             working_memory_weight=working_memory_weight * 0.5,
             living_assoc_vec=living_assoc_vec,
@@ -872,7 +925,12 @@ class LanguageCortex:
             working_memory_slots=working_memory_slots,
         )
         thoughts.append(th0)
-        temps.append(0.18 if grounded_known else round(max(0.36, eff_base_t - 0.08), 3))
+        # Preserve neuromodulation (NA arousal lowers precision temperature even on familiar cues!)
+        prec_temp = round(
+            max(0.18, (eff_base_t - 0.14) if grounded_known else (eff_base_t - 0.08)),
+            3,
+        )
+        temps.append(prec_temp)
         labels.append("Precyzyjna")
         latent_slots.append(F.normalize(th0.columns_star.mean(dim=1, keepdim=True), dim=-1, eps=1e-6))
 
@@ -882,7 +940,7 @@ class LanguageCortex:
 
         # Step 2: Kontekstowa (feeds Step-1 latent thought slot + multi-turn context into Associative Cortex & Hopfield)
         if k_cand >= 2:
-            thought_cat_1 = None if grounded_known else torch.cat(latent_slots, dim=1)
+            thought_cat_1 = torch.cat(latent_slots, dim=1)
             th1 = cortex.perceive_and_think(
                 sensory_columns=w_ctx.columns if w_ctx is not None else (w_out.columns if grounded_known else th0.columns_star),
                 sensory_sdr=w_ctx.sdr if w_ctx is not None else (w_out.sdr if grounded_known else th0.z_star),
@@ -891,7 +949,7 @@ class LanguageCortex:
                 steps=min(6, eff_steps + 1),
                 noise_std=0.0,
                 update_last_active=False,
-                hopfield_min_sim=0.72,
+                hopfield_min_sim=0.38,
                 working_memory_sdr=working_memory_sdr if working_memory_weight > 0.0 else None,
                 working_memory_weight=working_memory_weight,
                 living_assoc_vec=living_assoc_vec,
@@ -914,7 +972,8 @@ class LanguageCortex:
                     thought_slots=thought_cat_1,
                 )
             thoughts.append(th1)
-            temps.append(0.30 if grounded_known else round(eff_base_t, 3))
+            ctx_temp = round(max(0.28, eff_base_t - (0.06 if grounded_known else 0.0)), 3)
+            temps.append(ctx_temp)
             labels.append("Kontekstowa")
             latent_slots.append(F.normalize(th1.columns_star.mean(dim=1, keepdim=True), dim=-1, eps=1e-6))
             chain_notes.append(
@@ -924,7 +983,7 @@ class LanguageCortex:
         # Step 3: Kreatywna (feeds accumulated latent thought chain [h_0, h_1] for broader synthesis)
         if k_cand >= 3:
             prev_th = thoughts[-1]
-            thought_cat_2 = None if grounded_known else torch.cat(latent_slots, dim=1)
+            thought_cat_2 = torch.cat(latent_slots, dim=1)
             th2 = cortex.perceive_and_think(
                 sensory_columns=w_out.columns if grounded_known else prev_th.columns_star,
                 sensory_sdr=w_out.sdr if grounded_known else prev_th.z_star,
@@ -933,7 +992,7 @@ class LanguageCortex:
                 steps=eff_steps,
                 noise_std=0.0 if grounded_known else cre_noise,
                 update_last_active=False,
-                hopfield_min_sim=0.80,
+                hopfield_min_sim=0.44,
                 working_memory_sdr=working_memory_sdr if working_memory_weight > 0.0 else None,
                 working_memory_weight=working_memory_weight * 0.5,
                 living_assoc_vec=living_assoc_vec,
@@ -1183,6 +1242,7 @@ class LanguageCortex:
             "confidence": winner["confidence"],
             "avg_nll": winner["avg_nll"],
             "quality": winner["quality"],
+            "alignment": winner["alignment"],
             "needs_correction": bool(winner["needs_correction"]),
             "label": winner["label"],
             "self_corrected": self_corrected,
@@ -1261,7 +1321,12 @@ class LanguageCortex:
         return w_out, thought, _stream_gen()
 
     # ── Denoising Autoencoder Training through k-WTA SDR Bottleneck ──────────
-    def _build_optimizer(self, lr: float, cond_lr_mult: float = 1.0) -> torch.optim.Optimizer:
+    def _build_optimizer(
+        self,
+        lr: float,
+        cond_lr_mult: float = 1.0,
+        wernicke_lr_mult: float = 1.0,
+    ) -> torch.optim.Optimizer:
         # Keep zero weight decay on Z* conditioning & Wernicke bottleneck pathways
         # so AdamW NEVER decays Z* conditioning or column/SDR projections toward zero.
         cond_keys = (
@@ -1271,21 +1336,44 @@ class LanguageCortex:
         decay_params: list[torch.nn.Parameter] = []
         norm_params: list[torch.nn.Parameter] = []
         cond_params: list[torch.nn.Parameter] = []
-        for mod in (self._wernicke_raw, self._broca_raw):
+        w_decay_params: list[torch.nn.Parameter] = []
+        w_norm_params: list[torch.nn.Parameter] = []
+        w_cond_params: list[torch.nn.Parameter] = []
+
+        w_mult = float(wernicke_lr_mult)
+        use_separate_w = 0.0 < w_mult < 0.999
+        mods = (self._broca_raw,) if w_mult <= 0.0 else (self._wernicke_raw, self._broca_raw)
+
+        for mod in mods:
+            is_w = (mod is self._wernicke_raw) and use_separate_w
             for name, p in mod.named_parameters():
                 if not p.requires_grad:
                     continue
                 if any(k in name for k in cond_keys):
-                    cond_params.append(p)
+                    (w_cond_params if is_w else cond_params).append(p)
                 elif p.ndim < 2 or "norm" in name or "router" in name or "keys_1" in name or "keys_2" in name or "query_proj" in name:
-                    norm_params.append(p)
+                    (w_norm_params if is_w else norm_params).append(p)
                 else:
-                    decay_params.append(p)
-        groups = [
-            {"params": decay_params, "lr": lr, "weight_decay": float(self.cfg.broca_weight_decay)},
-            {"params": norm_params, "lr": lr, "weight_decay": 0.0},
-            {"params": cond_params, "lr": lr * float(cond_lr_mult), "weight_decay": 0.0},
+                    (w_decay_params if is_w else decay_params).append(p)
+        groups: list[dict[str, Any]] = [
+            {"params": decay_params, "lr": lr, "weight_decay": float(self.cfg.broca_weight_decay), "_lr_mult": 1.0},
+            {"params": norm_params, "lr": lr, "weight_decay": 0.0, "_lr_mult": 1.0},
+            {"params": cond_params, "lr": lr * float(cond_lr_mult), "weight_decay": 0.0, "_lr_mult": float(cond_lr_mult)},
         ]
+        if use_separate_w:
+            if w_decay_params:
+                groups.append({"params": w_decay_params, "lr": lr * w_mult, "weight_decay": float(self.cfg.broca_weight_decay), "_lr_mult": w_mult})
+            if w_norm_params:
+                groups.append({"params": w_norm_params, "lr": lr * w_mult, "weight_decay": 0.0, "_lr_mult": w_mult})
+            if w_cond_params:
+                groups.append({"params": w_cond_params, "lr": lr * w_mult * float(cond_lr_mult), "weight_decay": 0.0, "_lr_mult": w_mult * float(cond_lr_mult)})
+        groups = [g for g in groups if g["params"]]
+        if (
+            self.device.type == "cuda"
+            and self._weight_dtype == torch.bfloat16
+            and bool(getattr(self.cfg, "use_8bit_optimizer", True))
+        ):
+            return BlockwiseAdamW8bit(groups, lr=lr)
         use_fused = self.device.type == "cuda"
         try:
             return torch.optim.AdamW(groups, lr=lr, fused=use_fused)
@@ -1312,6 +1400,94 @@ class LanguageCortex:
         align_recon = 0.25 * F.mse_loss(w_out.reconstructed_columns.float(), w_out.columns.detach().float())
         return dec_z + dec_cols + 0.5 * dec_sdr + align_recon
 
+    @staticmethod
+    def _pack_texts_python_fallback(
+        texts: list[str],
+        max_seq_len: int,
+        bos_id: int = 257,
+        eos_id: int = 258,
+        pad_id: int = 256,
+        pin_memory: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        rows_in: list[list[int]] = []
+        rows_tgt: list[list[int]] = []
+        rows_doc: list[list[int]] = []
+        cur_in: list[int] = []
+        cur_tgt: list[int] = []
+        cur_doc: list[int] = []
+        did = 1
+        for s in texts:
+            raw = s.encode("utf-8", errors="ignore")[: max(1, max_seq_len - 2)]
+            if not raw:
+                continue
+            need = len(raw) + 2
+            if cur_in and len(cur_in) + need > max_seq_len:
+                rows_in.append(cur_in); rows_tgt.append(cur_tgt); rows_doc.append(cur_doc)
+                cur_in, cur_tgt, cur_doc = [], [], []
+                did = 1
+            cur_in.append(bos_id); cur_doc.append(did); cur_tgt.append(raw[0])
+            for j, b in enumerate(raw):
+                cur_in.append(b); cur_doc.append(did)
+                cur_tgt.append(raw[j + 1] if j + 1 < len(raw) else eos_id)
+            cur_in.append(eos_id); cur_doc.append(did); cur_tgt.append(pad_id)
+            did += 1
+        if cur_in:
+            rows_in.append(cur_in); rows_tgt.append(cur_tgt); rows_doc.append(cur_doc)
+        n_rows = len(rows_in)
+        seq_len = max((len(r) for r in rows_in), default=1)
+        use_pin = bool(pin_memory and torch.cuda.is_available())
+        inp = torch.full((n_rows, seq_len), pad_id, dtype=torch.int64, pin_memory=use_pin)
+        tgt = torch.full((n_rows, seq_len), pad_id, dtype=torch.int64, pin_memory=use_pin)
+        doc = torch.zeros((n_rows, seq_len), dtype=torch.int32, pin_memory=use_pin)
+        vm = torch.zeros((n_rows, seq_len), dtype=torch.bool, pin_memory=use_pin)
+        for r in range(n_rows):
+            k = len(rows_in[r])
+            inp[r, :k] = torch.tensor(rows_in[r], dtype=torch.int64)
+            tgt[r, :k] = torch.tensor(rows_tgt[r], dtype=torch.int64)
+            doc[r, :k] = torch.tensor(rows_doc[r], dtype=torch.int32)
+            vm[r, :k] = True
+        return inp, tgt, doc, vm
+
+    def _pack_batch_for_broca(
+        self,
+        texts: list[str],
+        max_seq_len: int,
+        pin_memory: bool = True,
+    ) -> tuple[list[str], torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """
+        Pack multiple variable-length UTF-8 examples into dense fixed-length rows separated by <EOS>
+        with exact `doc_ids` for block-diagonal attention (ZERO cross-doc leakage, ~2-3x fewer wasted PAD tokens!).
+        Uses GIL-free C++ `pack_utf8_sequences_cpp` directly into Pinned RAM when available.
+        """
+        if cuda_ops.HAS_CUDA_EXT:
+            inp, tgt, doc, vm = cuda_ops.pack_utf8_sequences_cpp(
+                texts, int(max_seq_len), 257, 258, 256, bool(pin_memory)
+            )
+        else:
+            inp, tgt, doc, vm = self._pack_texts_python_fallback(
+                texts, int(max_seq_len), 257, 258, 256, bool(pin_memory)
+            )
+        # Reconstruct aligned packed source strings (one per packed row) for Wernicke Z_ctx
+        packed_srcs: list[str] = []
+        cur_parts: list[str] = []
+        cur_len = 0
+        for s in texts:
+            raw_len = min(len(s.encode("utf-8", errors="ignore")), max(1, max_seq_len - 2))
+            if raw_len == 0:
+                continue
+            need = raw_len + 2
+            if cur_parts and cur_len + need > max_seq_len:
+                packed_srcs.append(" ".join(cur_parts))
+                cur_parts = []
+                cur_len = 0
+            cur_parts.append(s)
+            cur_len += need
+        if cur_parts:
+            packed_srcs.append(" ".join(cur_parts))
+        while len(packed_srcs) < int(inp.shape[0]):
+            packed_srcs.append(texts[0] if texts else "Polski.")
+        return packed_srcs[: int(inp.shape[0])], inp, tgt, doc, vm
+
     def _train_denoising_epochs_unlocked(
         self,
         texts: list[str],
@@ -1320,7 +1496,10 @@ class LanguageCortex:
         batch_size: int,
         early_stop_loss: float,
         mask_prob: float = 0.18,
+        ewc_anchor: Any | None = None,
     ) -> dict[str, Any]:
+        import queue
+
         clean_texts = [t.strip() for t in texts if t and len(t.strip()) >= 8]
         if not clean_texts:
             return {
@@ -1343,66 +1522,142 @@ class LanguageCortex:
         epochs_run = 0
         bs = max(1, int(batch_size))
         is_cuda = self.device.type == "cuda"
+        use_packing = bool(getattr(self.cfg, "broca_use_sequence_packing", True)) and len(clean_texts) >= 4
+        if use_packing:
+            eff_lr = min(1.2e-3, float(lr) * 2.35)
+            for pg in opt.param_groups:
+                pg["lr"] = eff_lr
         ep_loss_gpu = torch.zeros((), device=self.device, dtype=torch.float32)
+        total_samples_seen = 0
+        total_bytes_seen = 0
+        total_raw_rows = 0
+        total_packed_rows = 0
+        last_ewc_pen = 0.0
+        steps_total = 0
 
         try:
-            for _ in range(max(1, int(epochs))):
-                epochs_run += 1
-                order = list(clean_texts)
-                random.shuffle(order)
-                ep_loss_gpu.zero_()
-                ep_batches = 0
+            with cuda_training_guard():
+                for _ in range(max(1, int(epochs))):
+                    epochs_run += 1
+                    order = list(clean_texts)
+                    random.shuffle(order)
+                    ep_loss_gpu.zero_()
+                    ep_batches = 0
 
-                for i in range(0, len(order), bs):
-                    batch = order[i : i + bs]
-                    in_bytes, in_mask = encode_utf8_bytes(
-                        batch,
-                        max_bytes=self.cfg.max_input_bytes,
-                        patch_size=self.cfg.patch_stride,
-                        add_bos_eos=False,
-                        mask_prob=mask_prob,
-                        device=self.device,
-                        pin_memory=is_cuda,
-                    )
-                    tgt_bytes, _ = encode_utf8_bytes(
-                        batch,
-                        max_bytes=self.cfg.broca_max_seq_len,
-                        patch_size=1,
-                        add_bos_eos=True,
-                        mask_prob=0.0,
-                        device=self.device,
-                        pin_memory=is_cuda,
-                    )
-                    opt.zero_grad(set_to_none=True)
-                    with amp_autocast(self.device):
-                        w_out = self.wernicke(in_bytes, in_mask)
-                        z_cols = self._normalize_z_columns(w_out.reconstructed_columns)
-                        if w_out.patch_columns is not None and w_out.patch_mask is not None:
-                            z_ctx = self._normalize_z_columns(torch.cat([z_cols, w_out.patch_columns], dim=1))
-                            prim_m = torch.ones((z_cols.shape[0], z_cols.shape[1]), dtype=torch.bool, device=self.device)
-                            z_ctx_mask = torch.cat([prim_m, w_out.patch_mask], dim=1)
-                        else:
-                            z_ctx = z_cols
-                            z_ctx_mask = None
-                        loss = self._broca_raw.compute_loss(tgt_bytes, z_ctx, memory_mask=z_ctx_mask) + self._wernicke_bottleneck_loss(w_out, z_cols)
-                    loss.backward()
-                    torch.nn.utils.clip_grad_norm_(
-                        list(self._wernicke_raw.parameters()) + list(self._broca_raw.parameters()),
-                        max_norm=1.0,
-                    )
-                    opt.step()
+                    # Build prefetched batches asynchronously in Pinned RAM so GPU never waits on CPU!
+                    batch_q: queue.Queue[Any] = queue.Queue(maxsize=4)
+                    pack_chunk = bs * 2 if use_packing else bs
 
-                    ep_loss_gpu += loss.detach().float()
-                    ep_batches += 1
-                    self._broca_raw.trained_steps += 1
+                    def _prep_worker(items: list[str] = order) -> None:
+                        try:
+                            for idx in range(0, len(items), pack_chunk):
+                                sub = items[idx : idx + pack_chunk]
+                                sub_bytes = sum(len(s.encode("utf-8", errors="ignore")) for s in sub)
+                                if use_packing:
+                                    # Pack ~2 short/medium examples per row -> ~2x higher throughput & sharp Z_ctx!
+                                    max_b = max(len(s.encode("utf-8", errors="ignore")) for s in sub)
+                                    pack_len = min(self.cfg.broca_max_seq_len, max(128, min(320, max_b * 2)))
+                                    p_srcs, p_in, p_tgt, p_doc, _ = self._pack_batch_for_broca(
+                                        sub, max_seq_len=pack_len, pin_memory=is_cuda
+                                    )
+                                    in_b, in_m = encode_utf8_bytes(
+                                        p_srcs,
+                                        max_bytes=self.cfg.max_input_bytes,
+                                        patch_size=self.cfg.patch_stride,
+                                        add_bos_eos=False,
+                                        mask_prob=mask_prob,
+                                        device=None,
+                                        pin_memory=is_cuda,
+                                    )
+                                    batch_q.put((in_b, in_m, p_in, p_tgt, p_doc, len(sub), sub_bytes, int(p_in.shape[0])))
+                                else:
+                                    in_b, in_m = encode_utf8_bytes(
+                                        sub,
+                                        max_bytes=self.cfg.max_input_bytes,
+                                        patch_size=self.cfg.patch_stride,
+                                        add_bos_eos=False,
+                                        mask_prob=mask_prob,
+                                        device=None,
+                                        pin_memory=is_cuda,
+                                    )
+                                    tg_b, _ = encode_utf8_bytes(
+                                        sub,
+                                        max_bytes=self.cfg.broca_max_seq_len,
+                                        patch_size=1,
+                                        add_bos_eos=True,
+                                        mask_prob=0.0,
+                                        device=None,
+                                        pin_memory=is_cuda,
+                                    )
+                                    batch_q.put((in_b, in_m, tg_b, None, None, len(sub), sub_bytes, len(sub)))
+                        finally:
+                            batch_q.put(None)
 
-                loss_end = float((ep_loss_gpu / float(max(1, ep_batches))).item())
-                if loss_start is None:
-                    loss_start = loss_end
-                self._broca_raw._update_fluency(loss_end)
-                # Early stopping around 0.85-1.0 to avoid 1:1 memorization
-                if loss_end <= early_stop_loss:
-                    break
+                    prep_t = threading.Thread(target=_prep_worker, daemon=True)
+                    prep_t.start()
+                    try:
+                        while True:
+                            item = batch_q.get()
+                            if item is None:
+                                break
+                            in_cpu, mask_cpu, tok_cpu, tgt_cpu, doc_cpu, n_samp, n_bytes, n_rows = item
+                            in_bytes = in_cpu.to(self.device, non_blocking=is_cuda)
+                            in_mask = mask_cpu.to(self.device, non_blocking=is_cuda)
+                            tok_t = tok_cpu.to(self.device, non_blocking=is_cuda)
+                            tgt_t = tgt_cpu.to(self.device, non_blocking=is_cuda) if tgt_cpu is not None else None
+                            doc_t = doc_cpu.to(self.device, non_blocking=is_cuda) if doc_cpu is not None else None
+
+                            opt.zero_grad(set_to_none=True)
+                            with amp_autocast(self.device):
+                                w_out = self.wernicke(in_bytes, in_mask)
+                                z_cols = self._normalize_z_columns(w_out.reconstructed_columns)
+                                if w_out.patch_columns is not None and w_out.patch_mask is not None:
+                                    z_ctx = self._normalize_z_columns(torch.cat([z_cols, w_out.patch_columns], dim=1))
+                                    prim_m = torch.ones((z_cols.shape[0], z_cols.shape[1]), dtype=torch.bool, device=self.device)
+                                    z_ctx_mask = torch.cat([prim_m, w_out.patch_mask], dim=1)
+                                else:
+                                    z_ctx = z_cols
+                                    z_ctx_mask = None
+                                if tgt_t is not None and doc_t is not None:
+                                    b_loss = self._broca_raw.compute_loss(
+                                        tok_t,
+                                        z_ctx,
+                                        memory_mask=z_ctx_mask,
+                                        packed_inputs=tok_t,
+                                        packed_targets=tgt_t,
+                                        doc_ids=doc_t,
+                                    )
+                                else:
+                                    b_loss = self._broca_raw.compute_loss(tok_t, z_ctx, memory_mask=z_ctx_mask)
+                                loss = b_loss + self._wernicke_bottleneck_loss(w_out, z_cols)
+                                if ewc_anchor is not None:
+                                    ewc_pen = ewc_anchor.penalty(self._broca_raw)
+                                    loss = loss + ewc_pen
+                                    last_ewc_pen = float(ewc_pen.detach().item())
+                            loss.backward()
+                            torch.nn.utils.clip_grad_norm_(
+                                list(self._wernicke_raw.parameters()) + list(self._broca_raw.parameters()),
+                                max_norm=1.0,
+                            )
+                            opt.step()
+
+                            ep_loss_gpu += loss.detach().float()
+                            ep_batches += 1
+                            steps_total += 1
+                            total_samples_seen += n_samp
+                            total_bytes_seen += n_bytes
+                            total_raw_rows += n_samp
+                            total_packed_rows += max(1, n_rows)
+                            self._broca_raw.trained_steps += 1
+                    finally:
+                        prep_t.join(timeout=2.0)
+
+                    loss_end = float((ep_loss_gpu / float(max(1, ep_batches))).item())
+                    if loss_start is None:
+                        loss_start = loss_end
+                    self._broca_raw._update_fluency(loss_end)
+                    if loss_end <= early_stop_loss:
+                        break
         finally:
             opt.zero_grad(set_to_none=True)
             del opt
@@ -1412,15 +1667,28 @@ class LanguageCortex:
                 torch.cuda.synchronize()
                 torch.cuda.empty_cache()
 
+        elapsed_sec = max(1e-6, time.perf_counter() - t0)
+        self.last_train_throughput = {
+            "samples_per_sec": round(total_samples_seen / elapsed_sec, 2),
+            "bytes_per_sec": round(total_bytes_seen / elapsed_sec, 1),
+            "sequence_packing": use_packing,
+            "pack_ratio": round(float(total_raw_rows) / float(max(1, total_packed_rows)), 2),
+            "ewc_penalty": round(last_ewc_pen, 6),
+        }
         self._refresh_status()
         return {
             "trained": True,
             "samples": len(clean_texts),
+            "steps": steps_total,
             "epochs_run": epochs_run,
             "loss_start": round(float(loss_start if loss_start is not None else loss_end), 4),
             "loss_end": round(float(loss_end), 4),
             "fluency": self._broca_raw.fluency_score,
-            "duration_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "duration_ms": round(elapsed_sec * 1000.0, 2),
+            "samples_per_sec": self.last_train_throughput["samples_per_sec"],
+            "bytes_per_sec": self.last_train_throughput["bytes_per_sec"],
+            "sequence_packing": use_packing,
+            "ewc_penalty": round(last_ewc_pen, 6),
         }
 
     def train_denoising_sleep(
@@ -1428,6 +1696,7 @@ class LanguageCortex:
         texts: list[str],
         epochs: int | None = None,
         cortex: BiologicalAssociativeCortex | None = None,
+        ewc_anchor: Any | None = None,
     ) -> dict[str, Any]:
         """
         Sleep consolidation for Broca that NEVER resets or degrades dialogue tuning:
@@ -1455,8 +1724,11 @@ class LanguageCortex:
             pinned_replay = [p for p in self._learned_qa_replay if p[0].lower() in self._pinned_qa_keys]
             unpinned_replay = [p for p in self._learned_qa_replay if p[0].lower() not in self._pinned_qa_keys][-16:]
             sleep_pairs = pinned_replay[-12:] + unpinned_replay[-8:]
+            seen_sleep_q = {p[0].lower() for p in sleep_pairs} | set(self._pinned_qa_keys)
             for txt in fresh[:8]:
-                sleep_pairs.append((txt, txt))
+                if txt.lower() not in seen_sleep_q:
+                    sleep_pairs.append((txt, txt))
+                    seen_sleep_q.add(txt.lower())
             if not sleep_pairs:
                 return {
                     "trained": False,
@@ -1499,6 +1771,7 @@ class LanguageCortex:
                 batch_size=self.cfg.broca_batch_size,
                 early_stop_loss=self.cfg.broca_early_stop_loss,
                 mask_prob=0.14,
+                ewc_anchor=ewc_anchor,
             )
             if res["trained"]:
                 self.lora_updates_count += 1
@@ -1522,11 +1795,16 @@ class LanguageCortex:
              Q&A answers (e.g. 'co to jest kot', 'co to jest fotosynteza') stay 100% intact.
           4. Pinned entries (`pinned=True`) can NEVER be evicted from `_learned_qa_replay`.
         """
-        clean_new = [
-            (q.strip(), a.strip()[:600])
-            for q, a in pairs
-            if q and a and len(q.strip()) >= 2 and len(a.strip()) >= 6 and not is_ai_corporate_reply(a)
-        ]
+        clean_new: list[tuple[str, str]] = []
+        _seen_clean_q: set[str] = set()
+        for q, a in pairs:
+            qs = (q or "").strip()
+            as_ = (a or "").strip()[:600]
+            if len(qs) >= 2 and len(as_) >= 6 and not is_ai_corporate_reply(as_):
+                ql = qs.lower()
+                if ql not in _seen_clean_q:
+                    _seen_clean_q.add(ql)
+                    clean_new.append((qs, as_))
         if not clean_new:
             return None
 
@@ -1569,19 +1847,24 @@ class LanguageCortex:
             # Compact bfloat16 snapshot of trainable weights for EWC L2 anchor penalty
             anchor_params = [(p, p.detach().to(dtype=torch.bfloat16).clone()) for p in trainable_params]
 
-            kwargs: dict[str, Any] = {}
-            if self.device.type == "cuda":
-                kwargs["fused"] = True
             lr_scale = 0.45 if lightweight else 1.0
             self._broca_raw.set_peer_lr(scale=lr_scale)
-            opt = torch.optim.AdamW(
-                [
-                    {"params": broca_decay, "lr": 2.5e-4 * lr_scale, "weight_decay": 0.01},
-                    {"params": broca_no_decay, "lr": 2.5e-4 * lr_scale, "weight_decay": 0.0},
-                    {"params": broca_cond, "lr": 8.0e-4 * lr_scale, "weight_decay": 0.0},
-                ],
-                **kwargs,
-            )
+            online_groups = [
+                {"params": broca_decay, "lr": 2.5e-4 * lr_scale, "weight_decay": 0.01},
+                {"params": broca_no_decay, "lr": 2.5e-4 * lr_scale, "weight_decay": 0.0},
+                {"params": broca_cond, "lr": 8.0e-4 * lr_scale, "weight_decay": 0.0},
+            ]
+            if (
+                self.device.type == "cuda"
+                and self._weight_dtype == torch.bfloat16
+                and bool(getattr(self.cfg, "use_8bit_optimizer", True))
+            ):
+                opt: torch.optim.Optimizer = BlockwiseAdamW8bit(online_groups, lr=2.5e-4 * lr_scale)
+            else:
+                kwargs: dict[str, Any] = {}
+                if self.device.type == "cuda":
+                    kwargs["fused"] = True
+                opt = torch.optim.AdamW(online_groups, **kwargs)
 
             is_cuda = self.device.type == "cuda"
             tgt_cap = min(640, self.cfg.broca_max_seq_len - 2)
@@ -1664,48 +1947,49 @@ class LanguageCortex:
             moe_aux_coef = float(getattr(self.cfg, "broca_moe_aux_loss_coef", 0.01)) if self._broca_raw.has_sparse_router else 0.0
             moe_z_coef = float(getattr(self.cfg, "broca_moe_z_loss_coef", 0.001)) if self._broca_raw.has_sparse_router else 0.0
             try:
-                for step_i in range(max_steps):
-                    rep_slice = random.sample(replay, k=min(replay_step_bs, len(replay)))
-                    rep_tgt, rep_z, rep_mask, rep_p_lens = _encode_ctx_and_tgt(rep_slice)
-                    opt.zero_grad(set_to_none=True)
-                    with amp_autocast(self.device):
-                        ce_new, aux_new, z_new = self._broca_raw.compute_loss(
-                            new_tgt,
-                            new_z,
-                            label_smoothing=0.01,
-                            decoder_byte_dropout=0.02,
-                            clean_z=True,
-                            memory_mask=new_mask,
-                            return_components=True,
-                            prefix_weight=3.0,
-                            prompt_lens=new_p_lens,
-                        )
-                        ce_rep, aux_rep, z_rep = self._broca_raw.compute_loss(
-                            rep_tgt,
-                            rep_z,
-                            label_smoothing=0.02,
-                            decoder_byte_dropout=0.05,
-                            clean_z=True,
-                            memory_mask=rep_mask,
-                            return_components=True,
-                            prefix_weight=2.0,
-                            prompt_lens=rep_p_lens,
-                        )
-                        loss_new = ce_new + moe_aux_coef * aux_new + moe_z_coef * z_new
-                        loss_rep = ce_rep + moe_aux_coef * aux_rep + moe_z_coef * z_rep
-                        ewc_pen = sum((p - p0.to(dtype=p.dtype)).pow(2).sum() for p, p0 in anchor_params)
-                        loss = 0.65 * loss_new + 0.35 * loss_rep + ewc_weight * ewc_pen
-                    loss.backward()
-                    torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
-                    opt.step()
-                    self._broca_raw.trained_steps += 1
-                    if use_vp:
-                        self._broca_raw.verbatim_prompt_steps += 1
-                    last_new_t = ce_new.detach().float()
-                    del rep_tgt, rep_z, rep_mask, rep_p_lens
-                    if ((step_i + 1) % 4 == 0 or step_i + 1 == max_steps) and float(last_new_t.item()) <= 0.25:
-                        break
-                last_new_loss = float(last_new_t.item())
+                with cuda_training_guard():
+                    for step_i in range(max_steps):
+                        rep_slice = random.sample(replay, k=min(replay_step_bs, len(replay)))
+                        rep_tgt, rep_z, rep_mask, rep_p_lens = _encode_ctx_and_tgt(rep_slice)
+                        opt.zero_grad(set_to_none=True)
+                        with amp_autocast(self.device):
+                            ce_new, aux_new, z_new = self._broca_raw.compute_loss(
+                                new_tgt,
+                                new_z,
+                                label_smoothing=0.01,
+                                decoder_byte_dropout=0.02,
+                                clean_z=True,
+                                memory_mask=new_mask,
+                                return_components=True,
+                                prefix_weight=3.0,
+                                prompt_lens=new_p_lens,
+                            )
+                            ce_rep, aux_rep, z_rep = self._broca_raw.compute_loss(
+                                rep_tgt,
+                                rep_z,
+                                label_smoothing=0.02,
+                                decoder_byte_dropout=0.05,
+                                clean_z=True,
+                                memory_mask=rep_mask,
+                                return_components=True,
+                                prefix_weight=2.0,
+                                prompt_lens=rep_p_lens,
+                            )
+                            loss_new = ce_new + moe_aux_coef * aux_new + moe_z_coef * z_new
+                            loss_rep = ce_rep + moe_aux_coef * aux_rep + moe_z_coef * z_rep
+                            ewc_pen = sum((p - p0.to(dtype=p.dtype)).pow(2).sum() for p, p0 in anchor_params)
+                            loss = 0.65 * loss_new + 0.35 * loss_rep + ewc_weight * ewc_pen
+                        loss.backward()
+                        torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
+                        opt.step()
+                        self._broca_raw.trained_steps += 1
+                        if use_vp:
+                            self._broca_raw.verbatim_prompt_steps += 1
+                        last_new_t = ce_new.detach().float()
+                        del rep_tgt, rep_z, rep_mask, rep_p_lens
+                        if ((step_i + 1) % 4 == 0 or step_i + 1 == max_steps) and float(last_new_t.item()) <= 0.25:
+                            break
+                    last_new_loss = float(last_new_t.item())
             finally:
                 self._broca_raw.set_peer_lr(scale=1.0)
                 opt.zero_grad(set_to_none=True)
@@ -1775,6 +2059,12 @@ class LanguageCortex:
         train_working_memory: bool = True,
         parquet_replay_pairs: list[tuple[str, str]] | None = None,
         use_verbatim_prompt: bool | None = None,
+        ewc_anchor: Any | None = None,
+        wernicke_lr_mult: float | None = None,
+        hippo_circuit: Any | None = None,
+        micro_batch_size: int | None = None,
+        polish_max_epochs: int = 10,
+        polish_stop_loss: float = 0.45,
     ) -> dict[str, Any]:
         """
         Tokenless Dialogue + Q&A Fine-Tuning through the full cognitive pipeline:
@@ -1814,15 +2104,16 @@ class LanguageCortex:
         if batch_size is not None:
             bs = int(batch_size)
         elif is_cuda:
-            try:
-                vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024.0 ** 3)
-            except Exception:
-                vram_gb = 12.0
-            # Keep peak activations well below 10 GB on 16 GB GPUs (zero Windows WDDM RAM paging!)
-            bs = 24 if vram_gb >= 14.0 else 16
+            max_vram_cfg = float(getattr(self.cfg, "max_vram_gb", 7.0))
+            bs = min(int(self.cfg.broca_batch_size), 16 if max_vram_cfg <= 8.0 else 24)
         else:
-            bs = 24
+            bs = 16
         bs = max(2, bs)
+        cfg_micro = max(1, int(getattr(self.cfg, "broca_micro_batch_size", 6)))
+        cur_micro_bs = max(1, min(bs, int(micro_batch_size) if micro_batch_size is not None else cfg_micro))
+        eff_w_lr_mult = 0.0 if freeze_wernicke else float(1.0 if wernicke_lr_mult is None else wernicke_lr_mult)
+        oom_recoveries = 0
+        last_ewc_pen = 0.0
         total_epochs = max(1, int(epochs))
         freeze_wernicke = bool(freeze_wernicke)
         train_recalled_columns = bool(train_recalled_columns)
@@ -1918,12 +2209,9 @@ class LanguageCortex:
             use_alt_prob: float,
             mask_p: float,
             allow_prompt_drop: bool = True,
-        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+            pack_inputs: bool = True,
+        ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor, torch.Tensor | None]:
             b_n = len(idxs)
-            q_arrs = [
-                pre_q_alt[i] if (use_alt_prob > 0.0 and random.random() < use_alt_prob) else pre_q_orig[i]
-                for i in idxs
-            ]
             p_arrs: list[np.ndarray] = []
             for i in idxs:
                 pb = pre_prompt_orig[i]
@@ -1932,22 +2220,11 @@ class LanguageCortex:
                 else:
                     p_arrs.append(np.empty((0,), dtype=np.uint8))
             a_arrs = [pre_ans[i] for i in idxs]
-            q_max = max((len(x) for x in q_arrs), default=1)
-            if patch_stride > 1:
-                q_max = max(patch_stride, math.ceil(q_max / patch_stride) * patch_stride)
-            q_max = min(in_cap, max(1, q_max))
-            if patch_stride > 1 and q_max % patch_stride != 0:
-                q_max = max(patch_stride, (q_max // patch_stride) * patch_stride)
             row_tot_lens = [min(tgt_cap, len(p_arrs[r]) + len(a_arrs[r])) + 2 for r in range(b_n)]
             a_max = min(self.cfg.broca_max_seq_len, max(3, max(row_tot_lens, default=1)))
 
-            q_np = np.full((b_n, q_max), PAD_BYTE, dtype=np.int64)
             a_np = np.full((b_n, a_max), PAD_BYTE, dtype=np.int64)
             p_lens_np = np.zeros((b_n,), dtype=np.int64)
-            for r, arr in enumerate(q_arrs):
-                n = min(len(arr), q_max)
-                if n > 0:
-                    q_np[r, :n] = arr[:n]
             for r, (p_arr, a_arr) in enumerate(zip(p_arrs, a_arrs)):
                 p_n = min(len(p_arr), max(0, a_max - 10))
                 ans_n = min(len(a_arr), max(1, a_max - 2 - p_n))
@@ -1959,27 +2236,50 @@ class LanguageCortex:
                 a_np[r, 1 + p_n + ans_n] = EOS_BYTE
                 p_lens_np[r] = p_n
 
-            in_t = torch.from_numpy(q_np)
-            mask_t = in_t.ne(PAD_BYTE)
             tgt_t = torch.from_numpy(a_np)
             pl_t = torch.from_numpy(p_lens_np) if eff_verbatim else None
             if is_cuda:
-                in_b = in_t.pin_memory().to(self.device, non_blocking=True)
-                in_m = mask_t.pin_memory().to(self.device, non_blocking=True)
                 tg_b = tgt_t.pin_memory().to(self.device, non_blocking=True)
                 pl_b = pl_t.pin_memory().to(self.device, non_blocking=True) if pl_t is not None else None
             else:
-                in_b = in_t.to(self.device)
-                in_m = mask_t.to(self.device)
                 tg_b = tgt_t.to(self.device)
                 pl_b = pl_t.to(self.device) if pl_t is not None else None
+
+            if not pack_inputs:
+                return None, None, tg_b, pl_b
+
+            q_arrs = [
+                pre_q_alt[i] if (use_alt_prob > 0.0 and random.random() < use_alt_prob) else pre_q_orig[i]
+                for i in idxs
+            ]
+            q_max = max((len(x) for x in q_arrs), default=1)
+            if patch_stride > 1:
+                q_max = max(patch_stride, math.ceil(q_max / patch_stride) * patch_stride)
+            q_max = min(in_cap, max(1, q_max))
+            if patch_stride > 1 and q_max % patch_stride != 0:
+                q_max = max(patch_stride, (q_max // patch_stride) * patch_stride)
+
+            q_np = np.full((b_n, q_max), PAD_BYTE, dtype=np.int64)
+            for r, arr in enumerate(q_arrs):
+                n = min(len(arr), q_max)
+                if n > 0:
+                    q_np[r, :n] = arr[:n]
+
+            in_t = torch.from_numpy(q_np)
+            mask_t = in_t.ne(PAD_BYTE)
+            if is_cuda:
+                in_b = in_t.pin_memory().to(self.device, non_blocking=True)
+                in_m = mask_t.pin_memory().to(self.device, non_blocking=True)
+            else:
+                in_b = in_t.to(self.device)
+                in_m = mask_t.to(self.device)
             if mask_p > 0.0:
                 corruptible = in_m & (in_b < 256)
                 drop = (torch.rand(in_b.shape, device=self.device) < mask_p) & corruptible
                 in_b = torch.where(drop, torch.full_like(in_b, MASK_BYTE), in_b)
             return in_b, in_m, tg_b, pl_b
 
-        with self._op_lock:
+        with self._op_lock, cuda_training_guard():
             self._broca_raw.maybe_repair_collapsed_conditioning()
             wernicke_prev_grad: list[tuple[torch.nn.Parameter, bool]] = []
             if freeze_wernicke:
@@ -1991,7 +2291,7 @@ class LanguageCortex:
                 self._wernicke_raw.train()
             self._broca_raw.train()
             cond_mult = 2.0
-            opt = self._build_optimizer(lr=eff_lr, cond_lr_mult=cond_mult)
+            opt = self._build_optimizer(lr=eff_lr, cond_lr_mult=cond_mult, wernicke_lr_mult=eff_w_lr_mult)
             opt_p: torch.optim.Optimizer | None = None
 
             loss_start: float | None = None
@@ -2011,7 +2311,7 @@ class LanguageCortex:
             if probe_pool:
                 random.shuffle(probe_pool)
             probe_idx = 0
-            last_probe_t = 0.0
+            last_probe_t = time.perf_counter()
             last_cb_t = 0.0
 
             def _emit_dialogue_progress(phase: str, ep_num: int, ep_tot: int, force_probe: bool = False) -> None:
@@ -2021,8 +2321,8 @@ class LanguageCortex:
                 now = time.perf_counter()
                 do_probe = bool(probe_pool) and (
                     force_probe
-                    or last_probe_t == 0.0
-                    or (now - last_probe_t) >= 4.0
+                    or (ep_num > 0 and ep_num % 16 == 0)
+                    or (now - last_probe_t) >= 60.0
                 )
                 if not do_probe and (now - last_cb_t) < 0.55:
                     return
@@ -2058,7 +2358,7 @@ class LanguageCortex:
                             )
                             gen_p = self.decode_columns(
                                 t_p.context_columns if t_p.context_columns is not None else t_p.columns_star,
-                                max_new_bytes=min(512, self.cfg.broca_max_new_bytes, self.cfg.broca_max_seq_len - 2),
+                                max_new_bytes=min(160, self.cfg.broca_max_new_bytes, self.cfg.broca_max_seq_len - 2),
                                 temperature=0.55,
                                 memory_mask=t_p.context_mask,
                                 prompt_text=probe_vp,
@@ -2067,7 +2367,8 @@ class LanguageCortex:
                     except Exception:
                         sample_brain = ""
                     finally:
-                        self._wernicke_raw.train()
+                        if not freeze_wernicke:
+                            self._wernicke_raw.train()
                         self._broca_raw.train()
                     last_probe_t = time.perf_counter()
                 last_cb_t = time.perf_counter()
@@ -2096,16 +2397,167 @@ class LanguageCortex:
             cuda_ev_ring = [torch.cuda.Event(), torch.cuda.Event()] if is_cuda else []
             ev_slot = 0
             ev_armed = 0
+            frozen_cache: dict[str, Any] | None = None
             try:
+                # One-time precomputation cache when Wernicke is frozen (Phases 2-4):
+                # eliminates 85x redundant Wernicke forward passes and per-sample CA3 retrieve() syncs.
+                if freeze_wernicke and len(all_indices) > 0:
+                    cache_bs = min(max(8, bs * 2), 64) if is_cuda else 32
+                    c_z_list: list[torch.Tensor] = []
+                    c_col_list: list[torch.Tensor] = []
+                    c_sdr_list: list[torch.Tensor] = []
+                    c_pc_list: list[torch.Tensor] = []
+                    c_pm_list: list[torch.Tensor] = []
+                    c_p_lens: list[int] = []
+                    c_ca3_list: list[torch.Tensor] = []
+                    c_ca3_has_list: list[bool] = []
+                    want_ca3_cache = bool(train_recalled_columns and hippo_circuit is not None and len(hippo_circuit) > 0)
+                    with torch.no_grad():
+                        for c0 in range(0, len(all_indices), cache_bs):
+                            c_idxs = all_indices[c0 : c0 + cache_bs]
+                            c_in_b, c_in_m, _, _ = _pack_preencoded_batch(
+                                c_idxs, use_alt_prob=0.0, mask_p=0.0, allow_prompt_drop=False, pack_inputs=True
+                            )
+                            with amp_autocast(self.device):
+                                w_c = self._wernicke_raw(c_in_b, c_in_m)
+                                z_w_c = self._normalize_z_columns(w_c.reconstructed_columns.detach())
+                            c_z_list.append(z_w_c.to(device="cpu", dtype=torch.bfloat16))
+                            c_col_list.append(w_c.columns.detach().to(device="cpu", dtype=torch.bfloat16))
+                            c_sdr_list.append(w_c.sdr.detach().to(device="cpu", dtype=torch.bfloat16))
+                            if w_c.patch_columns is not None and w_c.patch_mask is not None:
+                                c_pc_list.append(w_c.patch_columns.detach().to(device="cpu", dtype=torch.bfloat16))
+                                pm_cpu = w_c.patch_mask.detach().to(device="cpu", dtype=torch.bool)
+                                c_pm_list.append(pm_cpu)
+                                c_p_lens.extend(int(v) for v in pm_cpu.sum(dim=1).tolist())
+                            if want_ca3_cache:
+                                rec_sdrs_c: list[torch.Tensor] = []
+                                for r_i in range(w_c.sdr.shape[0]):
+                                    rec = hippo_circuit.retrieve(w_c.sdr[r_i].detach())
+                                    pay = rec.get("recalled_payload")
+                                    if pay is not None and pay.shape[-1] == self.cfg.num_neurons:
+                                        rec_sdrs_c.append(pay.to(device=self.device, dtype=torch.float32))
+                                        c_ca3_has_list.append(True)
+                                    else:
+                                        rec_sdrs_c.append(torch.zeros((self.cfg.num_neurons,), device=self.device, dtype=torch.float32))
+                                        c_ca3_has_list.append(False)
+                                sdr_stack_c = torch.stack(rec_sdrs_c, dim=0)
+                                ca3_cols_c = self._normalize_z_columns(self._wernicke_raw.sdr_to_columns(sdr_stack_c).detach())
+                                c_ca3_list.append(ca3_cols_c.to(device="cpu", dtype=torch.bfloat16))
+                                del rec_sdrs_c, sdr_stack_c, ca3_cols_c
+                            del c_in_b, c_in_m, w_c, z_w_c
+
+                    cat_z = torch.cat(c_z_list, dim=0)
+                    cat_col = torch.cat(c_col_list, dim=0)
+                    cat_sdr = torch.cat(c_sdr_list, dim=0)
+                    del c_z_list, c_col_list, c_sdr_list
+
+                    cat_pc: torch.Tensor | None = None
+                    cat_pm: torch.Tensor | None = None
+                    if c_pc_list:
+                        max_p_all = max(t.shape[1] for t in c_pc_list)
+                        if any(t.shape[1] != max_p_all for t in c_pc_list):
+                            cat_pc = torch.cat(
+                                [F.pad(pc, (0, 0, 0, max_p_all - pc.shape[1]), value=0.0) if pc.shape[1] < max_p_all else pc for pc in c_pc_list],
+                                dim=0,
+                            )
+                            cat_pm = torch.cat(
+                                [F.pad(pm, (0, max_p_all - pm.shape[1]), value=False) if pm.shape[1] < max_p_all else pm for pm in c_pm_list],
+                                dim=0,
+                            )
+                        else:
+                            cat_pc = torch.cat(c_pc_list, dim=0)
+                            cat_pm = torch.cat(c_pm_list, dim=0)
+                    del c_pc_list, c_pm_list
+
+                    cat_ca3: torch.Tensor | None = torch.cat(c_ca3_list, dim=0) if (c_ca3_list and any(c_ca3_has_list)) else None
+                    del c_ca3_list
+
+                    cache_tensors = [t for t in (cat_z, cat_col, cat_sdr, cat_pc, cat_pm, cat_ca3) if t is not None]
+                    cache_bytes = sum(t.numel() * t.element_size() for t in cache_tensors)
+                    on_gpu = bool(is_cuda and cache_bytes < 250 * 1024 * 1024)
+                    if on_gpu:
+                        cat_z = cat_z.to(self.device)
+                        cat_col = cat_col.to(self.device)
+                        cat_sdr = cat_sdr.to(self.device)
+                        if cat_pc is not None:
+                            cat_pc = cat_pc.to(self.device)
+                        if cat_pm is not None:
+                            cat_pm = cat_pm.to(self.device)
+                        if cat_ca3 is not None:
+                            cat_ca3 = cat_ca3.to(self.device)
+                    elif is_cuda:
+                        cat_z = cat_z.pin_memory()
+                        cat_col = cat_col.pin_memory()
+                        cat_sdr = cat_sdr.pin_memory()
+                        if cat_pc is not None:
+                            cat_pc = cat_pc.pin_memory()
+                        if cat_pm is not None:
+                            cat_pm = cat_pm.pin_memory()
+                        if cat_ca3 is not None:
+                            cat_ca3 = cat_ca3.pin_memory()
+
+                    frozen_cache = {
+                        "on_gpu": on_gpu,
+                        "z_wernicke": cat_z,
+                        "columns": cat_col,
+                        "sdr": cat_sdr,
+                        "patch_columns": cat_pc,
+                        "patch_mask": cat_pm,
+                        "patch_lens": c_p_lens,
+                        "ca3_cols": cat_ca3,
+                        "ca3_has": c_ca3_has_list if cat_ca3 is not None else None,
+                    }
+                    del cache_tensors
+
+                def _slice_frozen_cache(
+                    idxs: list[int],
+                    add_z_noise: bool = False,
+                ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+                    assert frozen_cache is not None
+                    on_gpu_c = bool(frozen_cache["on_gpu"])
+                    idx_t = torch.tensor(idxs, dtype=torch.long, device=self.device if on_gpu_c else "cpu")
+                    if on_gpu_c:
+                        zw = frozen_cache["z_wernicke"].index_select(0, idx_t)
+                        col = frozen_cache["columns"].index_select(0, idx_t)
+                        sdr = frozen_cache["sdr"].index_select(0, idx_t)
+                    else:
+                        zw = frozen_cache["z_wernicke"].index_select(0, idx_t).to(self.device, non_blocking=is_cuda)
+                        col = frozen_cache["columns"].index_select(0, idx_t).to(self.device, non_blocking=is_cuda)
+                        sdr = frozen_cache["sdr"].index_select(0, idx_t).to(self.device, non_blocking=is_cuda)
+                    if add_z_noise:
+                        zw = self._normalize_z_columns(zw.float() + torch.randn_like(zw, dtype=torch.float32) * 0.015).to(dtype=zw.dtype)
+                    pc_src = frozen_cache["patch_columns"]
+                    pm_src = frozen_cache["patch_mask"]
+                    if pc_src is not None and pm_src is not None:
+                        p_lens_c = frozen_cache["patch_lens"]
+                        p_max_b = max(1, max((p_lens_c[i] for i in idxs), default=1))
+                        if on_gpu_c:
+                            pc = pc_src.index_select(0, idx_t)[:, :p_max_b, :]
+                            pm = pm_src.index_select(0, idx_t)[:, :p_max_b]
+                        else:
+                            pc = pc_src.index_select(0, idx_t)[:, :p_max_b, :].to(self.device, non_blocking=is_cuda)
+                            pm = pm_src.index_select(0, idx_t)[:, :p_max_b].to(self.device, non_blocking=is_cuda)
+                    else:
+                        pc, pm = None, None
+                    ca3_src = frozen_cache["ca3_cols"]
+                    ca3_has = frozen_cache["ca3_has"]
+                    if ca3_src is not None and ca3_has is not None and any(ca3_has[i] for i in idxs):
+                        if on_gpu_c:
+                            ca3_b = ca3_src.index_select(0, idx_t)
+                        else:
+                            ca3_b = ca3_src.index_select(0, idx_t).to(self.device, non_blocking=is_cuda)
+                    else:
+                        ca3_b = None
+                    return zw, col, sdr, pc, pm, ca3_b
+
                 for ep in range(total_epochs):
                     if stop_event is not None and stop_event.is_set():
                         break
                     epochs_run += 1
                     prog = float(ep) / float(max(1, total_epochs - 1))
                     scale = 0.15 + 0.85 * 0.5 * (1.0 + math.cos(math.pi * prog))
-                    opt.param_groups[0]["lr"] = eff_lr * scale
-                    opt.param_groups[1]["lr"] = eff_lr * scale
-                    opt.param_groups[2]["lr"] = eff_lr * cond_mult * scale
+                    for pg in opt.param_groups:
+                        pg["lr"] = eff_lr * float(pg.get("_lr_mult", 1.0)) * scale
                     self._broca_raw.set_peer_lr(scale=scale)
 
                     # Length-bucketed mini-batches cut wasted padding FLOPs by ~40% while shuffling batch order!
@@ -2115,15 +2567,32 @@ class LanguageCortex:
                     ep_loss_gpu.zero_()
                     ep_batches = 0
 
+                    def _fetch_ca3_recalled_cols(w_sdr: torch.Tensor) -> torch.Tensor | None:
+                        if not train_recalled_columns or hippo_circuit is None or len(hippo_circuit) == 0:
+                            return None
+                        recalled_sdrs: list[torch.Tensor] = []
+                        has_any = False
+                        with torch.no_grad():
+                            for r_i in range(w_sdr.shape[0]):
+                                rec = hippo_circuit.retrieve(w_sdr[r_i].detach())
+                                pay = rec.get("recalled_payload")
+                                if pay is not None and pay.shape[-1] == self.cfg.num_neurons:
+                                    recalled_sdrs.append(pay.to(device=self.device, dtype=torch.float32))
+                                    has_any = True
+                                else:
+                                    recalled_sdrs.append(torch.zeros((self.cfg.num_neurons,), device=self.device, dtype=torch.float32))
+                            if not has_any:
+                                return None
+                            sdr_stack = torch.stack(recalled_sdrs, dim=0)
+                            ca3_cols = self._wernicke_raw.sdr_to_columns(sdr_stack)
+                            return self._normalize_z_columns(ca3_cols.detach())
+
                     for batch_idxs in batches:
                         if is_cuda and ev_armed >= len(cuda_ev_ring):
                             cuda_ev_ring[ev_slot].synchronize()
-                        in_bytes, in_mask, tgt_bytes, p_lens_b = _pack_preencoded_batch(
-                            batch_idxs, use_alt_prob=0.25, mask_p=0.04, allow_prompt_drop=True
-                        )
 
                         def _synth_recalled_cols(tgt_b: torch.Tensor, p_lens_t: torch.Tensor | None = None) -> torch.Tensor | None:
-                            if not train_recalled_columns or tgt_b.shape[1] <= 1 or random.random() >= 0.50:
+                            if not train_recalled_columns or tgt_b.shape[1] <= 1 or random.random() >= 0.45:
                                 return None
                             if p_lens_t is not None:
                                 max_start = int(p_lens_t.max().item())
@@ -2164,73 +2633,126 @@ class LanguageCortex:
                                 rec_c = self._normalize_z_columns(rec_c + torch.randn_like(rec_c) * 0.08)
                             return rec_c
 
-                        opt.zero_grad(set_to_none=True)
-                        with amp_autocast(self.device):
-                            if freeze_wernicke:
-                                with torch.no_grad():
-                                    w_out = self._wernicke_raw(in_bytes, in_mask)
-                                    z_wernicke = self._normalize_z_columns(w_out.reconstructed_columns)
-                            else:
-                                w_out = self.wernicke(in_bytes, in_mask)
-                                z_wernicke = self._normalize_z_columns(w_out.reconstructed_columns)
+                        # Micro-batch + Gradient Accumulation with Automatic OOM Backoff
+                        while True:
+                            opt.zero_grad(set_to_none=True)
+                            micro_slices = [
+                                batch_idxs[m0 : m0 + cur_micro_bs]
+                                for m0 in range(0, len(batch_idxs), cur_micro_bs)
+                            ]
+                            n_micro = max(1, len(micro_slices))
+                            batch_ce_acc = torch.zeros((), device=self.device, dtype=torch.float32)
+                            try:
+                                for m_i, m_idxs in enumerate(micro_slices):
+                                    use_cached_w = frozen_cache is not None
+                                    in_bytes, in_mask, tgt_bytes, p_lens_b = _pack_preencoded_batch(
+                                        m_idxs,
+                                        use_alt_prob=0.25,
+                                        mask_p=0.04,
+                                        allow_prompt_drop=True,
+                                        pack_inputs=not use_cached_w,
+                                    )
+                                    w_out = None
+                                    with amp_autocast(self.device):
+                                        if use_cached_w:
+                                            z_wernicke, w_cols, w_sdr, w_patch_cols, w_patch_mask, ca3_rec = _slice_frozen_cache(
+                                                m_idxs, add_z_noise=True
+                                            )
+                                        elif freeze_wernicke:
+                                            with torch.no_grad():
+                                                w_out = self._wernicke_raw(in_bytes, in_mask)
+                                                z_wernicke = self._normalize_z_columns(w_out.reconstructed_columns)
+                                            w_cols = w_out.columns.detach()
+                                            w_sdr = w_out.sdr.detach()
+                                            w_patch_cols = w_out.patch_columns.detach() if w_out.patch_columns is not None else None
+                                            w_patch_mask = w_out.patch_mask.detach() if w_out.patch_mask is not None else None
+                                            ca3_rec = _fetch_ca3_recalled_cols(w_sdr)
+                                        else:
+                                            w_out = self.wernicke(in_bytes, in_mask)
+                                            z_wernicke = self._normalize_z_columns(w_out.reconstructed_columns)
+                                            w_cols = w_out.columns.detach()
+                                            w_sdr = w_out.sdr.detach()
+                                            w_patch_cols = w_out.patch_columns
+                                            w_patch_mask = w_out.patch_mask
+                                            ca3_rec = _fetch_ca3_recalled_cols(w_sdr)
 
-                            with torch.no_grad():
-                                thought = cortex.perceive_and_think(
-                                    sensory_columns=w_out.columns.detach(),
-                                    sensory_sdr=w_out.sdr.detach(),
-                                    engram_bank=engram_bank,
-                                    sdr_to_columns_fn=self._wernicke_raw.sdr_to_columns,
-                                    steps=self.cfg.attractor_steps,
-                                    noise_std=cortex_noise_std,
-                                    update_last_active=False,
-                                    sensory_patch_columns=w_out.patch_columns.detach() if w_out.patch_columns is not None else None,
-                                    sensory_patch_mask=w_out.patch_mask.detach() if w_out.patch_mask is not None else None,
-                                    compute_metrics=False,
-                                )
-                                z_cortex = thought.columns_star.to(dtype=z_wernicke.dtype)
+                                        with torch.no_grad():
+                                            thought = cortex.perceive_and_think(
+                                                sensory_columns=w_cols,
+                                                sensory_sdr=w_sdr,
+                                                engram_bank=engram_bank,
+                                                sdr_to_columns_fn=self._wernicke_raw.sdr_to_columns,
+                                                steps=self.cfg.attractor_steps,
+                                                noise_std=cortex_noise_std,
+                                                update_last_active=False,
+                                                sensory_patch_columns=w_patch_cols.detach() if w_patch_cols is not None else None,
+                                                sensory_patch_mask=w_patch_mask.detach() if w_patch_mask is not None else None,
+                                                compute_metrics=False,
+                                            )
+                                            z_cortex = thought.columns_star.to(dtype=z_wernicke.dtype)
 
-                            z_star = self._normalize_z_columns(z_wernicke + (z_cortex - z_wernicke.detach()))
-                            use_patches = random.random() >= 0.05
-                            synth_rec = _synth_recalled_cols(tgt_bytes, p_lens_b)
-                            if synth_rec is not None and thought.recalled_columns is not None:
-                                rec_cols_in = torch.cat([thought.recalled_columns, synth_rec.to(dtype=thought.recalled_columns.dtype)], dim=1)
-                            elif synth_rec is not None:
-                                rec_cols_in = synth_rec
-                            else:
-                                rec_cols_in = thought.recalled_columns
-                            wm_slots_in = _synth_wm_slots(batch_idxs, z_star)
-                            z_ctx, z_ctx_mask = cortex.build_context_columns(
-                                columns_star=z_star,
-                                sensory_patch_columns=w_out.patch_columns if use_patches else None,
-                                sensory_patch_mask=w_out.patch_mask if use_patches else None,
-                                recalled_columns=rec_cols_in,
-                                working_memory_slots=wm_slots_in,
-                            )
-                            ce_loss, aux_loss, z_loss = self._broca_raw.compute_loss(
-                                tgt_bytes,
-                                z_ctx,
-                                label_smoothing=eff_ls,
-                                decoder_byte_dropout=eff_drop,
-                                clean_z=True,
-                                memory_mask=z_ctx_mask,
-                                return_components=True,
-                                prefix_weight=3.0,
-                                prompt_lens=p_lens_b,
-                            )
-                            moe_reg = (
-                                float(getattr(self.cfg, "broca_moe_aux_loss_coef", 0.01)) * aux_loss
-                                + float(getattr(self.cfg, "broca_moe_z_loss_coef", 0.001)) * z_loss
-                            ) if self._broca_raw.has_sparse_router else 0.0
-                            cond_dec = self._broca_raw.conditioning_decorr_loss(z_ctx, z_ctx_mask)
-                            w_btl = 0.0 if freeze_wernicke else self._wernicke_bottleneck_loss(w_out, z_star)
-                            loss = ce_loss + moe_reg + cond_dec + w_btl
+                                        z_star = self._normalize_z_columns(z_wernicke + (z_cortex - z_wernicke.detach()))
+                                        use_patches = random.random() >= 0.05
+                                        rec_parts: list[torch.Tensor] = []
+                                        if thought.recalled_columns is not None:
+                                            rec_parts.append(thought.recalled_columns)
+                                        if ca3_rec is not None:
+                                            rec_parts.append(ca3_rec.to(dtype=z_star.dtype))
+                                        else:
+                                            synth_rec = _synth_recalled_cols(tgt_bytes, p_lens_b)
+                                            if synth_rec is not None:
+                                                rec_parts.append(synth_rec.to(dtype=z_star.dtype))
+                                        rec_cols_in = torch.cat(rec_parts, dim=1) if rec_parts else None
+                                        wm_slots_in = _synth_wm_slots(m_idxs, z_star)
+                                        z_ctx, z_ctx_mask = cortex.build_context_columns(
+                                            columns_star=z_star,
+                                            sensory_patch_columns=w_patch_cols if use_patches else None,
+                                            sensory_patch_mask=w_patch_mask if use_patches else None,
+                                            recalled_columns=rec_cols_in,
+                                            working_memory_slots=wm_slots_in,
+                                        )
+                                        ce_loss, aux_loss, z_loss = self._broca_raw.compute_loss(
+                                            tgt_bytes,
+                                            z_ctx,
+                                            label_smoothing=eff_ls,
+                                            decoder_byte_dropout=eff_drop,
+                                            clean_z=True,
+                                            memory_mask=z_ctx_mask,
+                                            return_components=True,
+                                            prefix_weight=3.0,
+                                            prompt_lens=p_lens_b,
+                                        )
+                                        moe_reg = (
+                                            float(getattr(self.cfg, "broca_moe_aux_loss_coef", 0.01)) * aux_loss
+                                            + float(getattr(self.cfg, "broca_moe_z_loss_coef", 0.001)) * z_loss
+                                        ) if self._broca_raw.has_sparse_router else 0.0
+                                        cond_dec = self._broca_raw.conditioning_decorr_loss(z_ctx, z_ctx_mask)
+                                        w_btl = 0.0 if (freeze_wernicke or w_out is None) else self._wernicke_bottleneck_loss(w_out, z_star)
+                                        loss = (ce_loss + moe_reg + cond_dec + w_btl) / float(n_micro)
+                                        if ewc_anchor is not None and m_i == n_micro - 1 and (ep_batches % 4 == 0):
+                                            ewc_pen = ewc_anchor.penalty(self._broca_raw) * 4.0
+                                            loss = loss + ewc_pen
+                                            last_ewc_pen = float(ewc_pen.detach().item()) * 0.25
 
-                        loss.backward()
-                        torch.nn.utils.clip_grad_norm_(all_params, max_norm=1.0)
-                        opt.step()
+                                    loss.backward()
+                                    batch_ce_acc += ce_loss.detach().float() / float(n_micro)
+                                    del in_bytes, in_mask, tgt_bytes, p_lens_b, w_out, w_cols, w_sdr, w_patch_cols, w_patch_mask, ca3_rec, z_wernicke, thought, z_cortex, z_star, z_ctx, z_ctx_mask, ce_loss, aux_loss, z_loss, loss
+
+                                torch.nn.utils.clip_grad_norm_(all_params, max_norm=1.0)
+                                opt.step()
+                                break
+                            except torch.cuda.OutOfMemoryError:
+                                opt.zero_grad(set_to_none=True)
+                                gc.collect()
+                                if is_cuda:
+                                    torch.cuda.empty_cache()
+                                if cur_micro_bs <= 1:
+                                    raise
+                                cur_micro_bs = max(1, cur_micro_bs // 2)
+                                oom_recoveries += 1
 
                         # Accumulate on GPU (ZERO per-step .item() CUDA sync stalls!)
-                        ep_loss_gpu += ce_loss.detach().float()
+                        ep_loss_gpu += batch_ce_acc
                         ep_batches += 1
                         self._broca_raw.trained_steps += 1
                         if eff_verbatim:
@@ -2250,36 +2772,47 @@ class LanguageCortex:
                         "dialogue_train",
                         epochs_run,
                         total_epochs,
-                        force_probe=(epochs_run == 1 or (is_last and (time.perf_counter() - last_probe_t) >= 0.8)),
+                        force_probe=is_last,
                     )
                     if hit_stop:
                         break
 
                 # Batched Predictive-Coding Hard-Example Scan (~25x faster than batch=1 loop!)
-                if total_epochs >= 40 and len(clean_pairs) >= 40 and (stop_event is None or not stop_event.is_set()):
+                max_p_epochs = max(0, int(polish_max_epochs))
+                eff_p_stop = float(polish_stop_loss)
+                if max_p_epochs > 0 and total_epochs >= 40 and len(clean_pairs) >= 40 and (stop_event is None or not stop_event.is_set()):
                     self._wernicke_raw.eval()
                     self._broca_raw.eval()
                     hard_indices: list[int] = []
-                    eval_bs = bs if is_cuda else 16
+                    eval_bs = min(bs, max(4, cur_micro_bs * 2)) if is_cuda else 16
                     from .sensory_wernicke import BYTE_VOCAB_SIZE
                     with torch.no_grad():
                         for i in range(0, len(dialogue_indices), eval_bs):
                             chunk_idxs = dialogue_indices[i : i + eval_bs]
+                            use_cached_eval = frozen_cache is not None
                             in_b, in_m, tgt_b, p_lens_eval = _pack_preencoded_batch(
-                                chunk_idxs, use_alt_prob=0.0, mask_p=0.0, allow_prompt_drop=False
+                                chunk_idxs,
+                                use_alt_prob=0.0,
+                                mask_p=0.0,
+                                allow_prompt_drop=False,
+                                pack_inputs=not use_cached_eval,
                             )
                             with amp_autocast(self.device):
-                                w_c = self._wernicke_raw(in_b, in_m)
+                                if use_cached_eval:
+                                    _, wc_cols, wc_sdr, wc_pc, wc_pm, _ = _slice_frozen_cache(chunk_idxs, add_z_noise=False)
+                                else:
+                                    w_c = self._wernicke_raw(in_b, in_m)
+                                    wc_cols, wc_sdr, wc_pc, wc_pm = w_c.columns, w_c.sdr, w_c.patch_columns, w_c.patch_mask
                                 t_c = cortex.perceive_and_think(
-                                    sensory_columns=w_c.columns,
-                                    sensory_sdr=w_c.sdr,
+                                    sensory_columns=wc_cols,
+                                    sensory_sdr=wc_sdr,
                                     engram_bank=None,
                                     sdr_to_columns_fn=self._wernicke_raw.sdr_to_columns,
                                     steps=self.cfg.attractor_steps,
                                     noise_std=0.0,
                                     update_last_active=False,
-                                    sensory_patch_columns=w_c.patch_columns,
-                                    sensory_patch_mask=w_c.patch_mask,
+                                    sensory_patch_columns=wc_pc,
+                                    sensory_patch_mask=wc_pm,
                                     compute_metrics=False,
                                 )
                                 eval_ctx = t_c.context_columns if t_c.context_columns is not None else t_c.columns_star
@@ -2326,6 +2859,13 @@ class LanguageCortex:
                                     hard_indices.append(chunk_idxs[j])
 
                     if hard_indices:
+                        # Free main optimizer BEFORE creating polish optimizer so peak VRAM never doubles!
+                        if opt is not None:
+                            opt.zero_grad(set_to_none=True)
+                            del opt
+                            opt = None
+                            if is_cuda:
+                                torch.cuda.empty_cache()
                         if not freeze_wernicke:
                             self._wernicke_raw.train()
                         else:
@@ -2334,7 +2874,6 @@ class LanguageCortex:
                         self._broca_raw.set_peer_lr(scale=0.65)
                         opt_p = self._build_optimizer(lr=eff_lr * 0.65, cond_lr_mult=2.0)
                         p_loss_gpu = torch.zeros((), device=self.device, dtype=torch.float32)
-                        max_p_epochs = 60
                         for p_ep in range(max_p_epochs):
                             if stop_event is not None and stop_event.is_set():
                                 break
@@ -2348,37 +2887,55 @@ class LanguageCortex:
                             p_loss_gpu.zero_()
                             p_cnt = 0
                             for p_batch_idxs in p_batches:
+                                use_cached_p = frozen_cache is not None
                                 in_bytes, in_mask, tgt_bytes, p_lens_p = _pack_preencoded_batch(
-                                    p_batch_idxs, use_alt_prob=0.15, mask_p=0.01, allow_prompt_drop=True
+                                    p_batch_idxs,
+                                    use_alt_prob=0.15,
+                                    mask_p=0.01,
+                                    allow_prompt_drop=True,
+                                    pack_inputs=not use_cached_p,
                                 )
                                 opt_p.zero_grad(set_to_none=True)
+                                w_out = None
                                 with amp_autocast(self.device):
-                                    if freeze_wernicke:
+                                    if use_cached_p:
+                                        z_wernicke, wp_cols, wp_sdr, wp_pc, wp_pm, _ = _slice_frozen_cache(
+                                            p_batch_idxs, add_z_noise=False
+                                        )
+                                    elif freeze_wernicke:
                                         with torch.no_grad():
                                             w_out = self._wernicke_raw(in_bytes, in_mask)
                                             z_wernicke = self._normalize_z_columns(w_out.reconstructed_columns)
+                                        wp_cols = w_out.columns.detach()
+                                        wp_sdr = w_out.sdr.detach()
+                                        wp_pc = w_out.patch_columns.detach() if w_out.patch_columns is not None else None
+                                        wp_pm = w_out.patch_mask.detach() if w_out.patch_mask is not None else None
                                     else:
                                         w_out = self.wernicke(in_bytes, in_mask)
                                         z_wernicke = self._normalize_z_columns(w_out.reconstructed_columns)
+                                        wp_cols = w_out.columns.detach()
+                                        wp_sdr = w_out.sdr.detach()
+                                        wp_pc = w_out.patch_columns
+                                        wp_pm = w_out.patch_mask
                                     with torch.no_grad():
                                         thought = cortex.perceive_and_think(
-                                            sensory_columns=w_out.columns.detach(),
-                                            sensory_sdr=w_out.sdr.detach(),
+                                            sensory_columns=wp_cols,
+                                            sensory_sdr=wp_sdr,
                                             engram_bank=engram_bank,
                                             sdr_to_columns_fn=self._wernicke_raw.sdr_to_columns,
                                             steps=self.cfg.attractor_steps,
                                             noise_std=0.002,
                                             update_last_active=False,
-                                            sensory_patch_columns=w_out.patch_columns.detach() if w_out.patch_columns is not None else None,
-                                            sensory_patch_mask=w_out.patch_mask.detach() if w_out.patch_mask is not None else None,
+                                            sensory_patch_columns=wp_pc.detach() if wp_pc is not None else None,
+                                            sensory_patch_mask=wp_pm.detach() if wp_pm is not None else None,
                                             compute_metrics=False,
                                         )
                                         z_cortex = thought.columns_star.to(dtype=z_wernicke.dtype)
                                     z_star = self._normalize_z_columns(z_wernicke + (z_cortex - z_wernicke.detach()))
                                     z_ctx, z_ctx_mask = cortex.build_context_columns(
                                         columns_star=z_star,
-                                        sensory_patch_columns=w_out.patch_columns,
-                                        sensory_patch_mask=w_out.patch_mask,
+                                        sensory_patch_columns=wp_pc,
+                                        sensory_patch_mask=wp_pm,
                                         recalled_columns=thought.recalled_columns,
                                     )
                                     ce_loss, aux_loss, z_loss = self._broca_raw.compute_loss(
@@ -2397,7 +2954,7 @@ class LanguageCortex:
                                         + float(getattr(self.cfg, "broca_moe_z_loss_coef", 0.001)) * z_loss
                                     ) if self._broca_raw.has_sparse_router else 0.0
                                     cond_dec = self._broca_raw.conditioning_decorr_loss(z_ctx, z_ctx_mask)
-                                    w_btl = 0.0 if freeze_wernicke else self._wernicke_bottleneck_loss(w_out, z_star)
+                                    w_btl = 0.0 if (freeze_wernicke or w_out is None) else self._wernicke_bottleneck_loss(w_out, z_star)
                                     loss = ce_loss + moe_reg + cond_dec + w_btl
                                 loss.backward()
                                 torch.nn.utils.clip_grad_norm_(all_params, max_norm=1.0)
@@ -2409,7 +2966,7 @@ class LanguageCortex:
                                     self._broca_raw.verbatim_prompt_steps += 1
                             loss_end = float((p_loss_gpu / float(max(1, p_cnt))).item())
                             self._broca_raw._update_fluency(loss_end)
-                            hit_p_stop = loss_end <= 0.14
+                            hit_p_stop = loss_end <= eff_p_stop
                             _emit_dialogue_progress(
                                 "dialogue_polish",
                                 p_ep + 1,
@@ -2419,15 +2976,20 @@ class LanguageCortex:
                             if hit_p_stop:
                                 break
             finally:
+                if frozen_cache is not None:
+                    frozen_cache.clear()
+                    frozen_cache = None
                 for p, req in wernicke_prev_grad:
                     p.requires_grad_(req)
                 self._broca_raw.set_peer_lr(scale=1.0)
-                opt.zero_grad(set_to_none=True)
+                if opt is not None:
+                    opt.zero_grad(set_to_none=True)
                 if opt_p is not None:
                     opt_p.zero_grad(set_to_none=True)
                 del opt, opt_p
                 self._wernicke_raw.eval()
                 self._broca_raw.eval()
+                gc.collect()
                 if is_cuda:
                     torch.cuda.synchronize()
                     torch.cuda.empty_cache()
@@ -2445,6 +3007,9 @@ class LanguageCortex:
                 "loss_end": round(float(loss_end), 4),
                 "fluency": self._broca_raw.fluency_score,
                 "duration_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "oom_recoveries": oom_recoveries,
+                "final_micro_batch": cur_micro_bs,
+                "ewc_penalty": round(last_ewc_pen, 6),
             }
 
     def train_language_cortex(
@@ -2655,6 +3220,11 @@ class LanguageCortex:
         progress_callback: Any | None = None,
         checkpoint_callback: Any | None = None,
         checkpoint_every: int = 500,
+        micro_batch_size: int | None = None,
+        grad_accum_steps: int | None = None,
+        ewc_anchor: Any | None = None,
+        wernicke_lr_mult: float = 1.0,
+        freeze_wernicke: bool = False,
     ) -> dict[str, Any]:
         """
         High-throughput RTX 5080 bfloat16 streaming Polish grammar & syntax trainer:
@@ -2670,23 +3240,92 @@ class LanguageCortex:
 
         t0 = time.perf_counter()
         bs = max(2, int(batch_size))
+        cfg_micro = max(1, int(getattr(self.cfg, "broca_micro_batch_size", 16)))
+        cur_micro_bs = max(1, int(micro_batch_size) if micro_batch_size is not None else min(bs, cfg_micro))
+        eff_accum = max(1, int(grad_accum_steps) if grad_accum_steps is not None else int(getattr(self.cfg, "broca_grad_accum_steps", 2)))
+        prev_ckpt_n = int(getattr(self._broca_raw, "checkpoint_every_n_layers", 2))
+        cfg_ckpt_n = max(1, int(getattr(self.cfg, "broca_checkpoint_every_n_layers", 2)))
+        eff_ckpt_n = max(cfg_ckpt_n, 3) if cur_micro_bs <= 12 else cfg_ckpt_n
+        if hasattr(self._broca_raw, "set_checkpoint_every_n_layers"):
+            self._broca_raw.set_checkpoint_every_n_layers(eff_ckpt_n)
         default_lr = self.cfg.broca_lr * (1.35 if bs >= 128 else 1.0)
         base_lr = float(lr if lr is not None else default_lr)
         stop_loss = float(early_stop_loss if early_stop_loss is not None else self.cfg.broca_early_stop_loss)
         steps_cap = max(1, int(max_steps))
         warmup_steps = min(150, max(10, steps_cap // 12))
         is_cuda = self.device.type == "cuda"
+        eff_w_lr_mult = 0.0 if freeze_wernicke else float(wernicke_lr_mult)
+        oom_recoveries = 0
+        last_ewc_pen = 0.0
 
-        all_params = list(self._wernicke_raw.parameters()) + list(self._broca_raw.parameters())
-        opt = self._build_optimizer(lr=base_lr)
+        wernicke_prev_grad: list[tuple[torch.nn.Parameter, bool]] = []
+        if freeze_wernicke:
+            for p in self._wernicke_raw.parameters():
+                wernicke_prev_grad.append((p, p.requires_grad))
+                p.requires_grad_(False)
+        all_params = (
+            [p for p in self._broca_raw.parameters() if p.requires_grad]
+            if freeze_wernicke
+            else (
+                [p for p in self._wernicke_raw.parameters() if p.requires_grad]
+                + [p for p in self._broca_raw.parameters() if p.requires_grad]
+            )
+        )
+        opt = self._build_optimizer(lr=base_lr, wernicke_lr_mult=eff_w_lr_mult)
 
         # Deeper async CPU prefetch queue with length-bucketing & pinned memory (zero GPU stalls!)
-        prefetch_q: queue.Queue[tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, str, str] | None] = queue.Queue(maxsize=12)
+        prefetch_q: queue.Queue[Any] = queue.Queue(maxsize=12)
         local_stop = threading.Event()
-        pool_target = bs * 16
+        eff_chunk_bs = max(bs, cur_micro_bs * eff_accum)
+        pool_target = eff_chunk_bs * 8
+
+        use_packing = bool(getattr(self.cfg, "broca_use_sequence_packing", True))
+        pack_max_bytes = min(int(self.cfg.broca_max_seq_len), max(256, int(getattr(self.cfg, "broca_pack_max_bytes", 576))))
+
+        def _emit_chunk(ch: list[tuple[str, str]]) -> None:
+            srcs = [x[0] for x in ch]
+            tgts = [x[1] for x in ch]
+            ch_bytes = sum(len(s.encode("utf-8", errors="ignore")) for s in tgts)
+            if use_packing and len(tgts) >= 4:
+                max_b = max(len(s.encode("utf-8", errors="ignore")) for s in tgts)
+                pack_len = min(pack_max_bytes, max(192, max_b * 3))
+                p_srcs, p_in, p_tgt, p_doc, _ = self._pack_batch_for_broca(
+                    tgts, max_seq_len=pack_len, pin_memory=is_cuda
+                )
+                in_b, in_m = encode_utf8_bytes(
+                    p_srcs,
+                    max_bytes=self.cfg.max_input_bytes,
+                    patch_size=self.cfg.patch_stride,
+                    add_bos_eos=False,
+                    mask_prob=0.0,
+                    device=None,
+                    pin_memory=is_cuda,
+                )
+                prefetch_q.put((in_b, in_m, p_in, p_tgt, p_doc, len(srcs), ch_bytes, int(p_in.shape[0]), srcs[0], tgts[0]))
+            else:
+                in_b, in_m = encode_utf8_bytes(
+                    srcs,
+                    max_bytes=self.cfg.max_input_bytes,
+                    patch_size=self.cfg.patch_stride,
+                    add_bos_eos=False,
+                    mask_prob=0.0,
+                    device=None,
+                    pin_memory=is_cuda,
+                )
+                tg_b, _ = encode_utf8_bytes(
+                    tgts,
+                    max_bytes=pack_max_bytes,
+                    patch_size=32,
+                    add_bos_eos=True,
+                    mask_prob=0.0,
+                    device=None,
+                    pin_memory=is_cuda,
+                )
+                prefetch_q.put((in_b, in_m, tg_b, None, None, len(srcs), ch_bytes, len(srcs), srcs[0], tgts[0]))
 
         def _producer() -> None:
             produced_steps = 0
+            chunk_n = eff_chunk_bs * 2 if use_packing else eff_chunk_bs
             try:
                 while produced_steps < steps_cap and not local_stop.is_set() and (stop_event is None or not stop_event.is_set()):
                     pool: list[tuple[str, str]] = []
@@ -2698,63 +3337,23 @@ class LanguageCortex:
                         pool.append(pair)
                         if len(pool) >= pool_target:
                             pool.sort(key=lambda x: len(x[1]))
-                            chunks = [pool[i : i + bs] for i in range(0, len(pool), bs) if len(pool[i : i + bs]) == bs]
+                            chunks = [pool[i : i + chunk_n] for i in range(0, len(pool), chunk_n) if len(pool[i : i + chunk_n]) >= bs]
                             random.shuffle(chunks)
                             for ch in chunks:
                                 if produced_steps >= steps_cap or local_stop.is_set() or (stop_event is not None and stop_event.is_set()):
                                     break
-                                srcs = [x[0] for x in ch]
-                                tgts = [x[1] for x in ch]
-                                in_b, in_m = encode_utf8_bytes(
-                                    srcs,
-                                    max_bytes=self.cfg.max_input_bytes,
-                                    patch_size=self.cfg.patch_stride,
-                                    add_bos_eos=False,
-                                    mask_prob=0.0,
-                                    device=None,
-                                    pin_memory=is_cuda,
-                                )
-                                tg_b, _ = encode_utf8_bytes(
-                                    tgts,
-                                    max_bytes=self.cfg.broca_max_seq_len,
-                                    patch_size=32,
-                                    add_bos_eos=True,
-                                    mask_prob=0.0,
-                                    device=None,
-                                    pin_memory=is_cuda,
-                                )
-                                prefetch_q.put((in_b, in_m, tg_b, len(srcs), srcs[0], tgts[0]))
+                                _emit_chunk(ch)
                                 produced_steps += 1
                             pool.clear()
                             if produced_steps >= steps_cap:
                                 break
                     if pool and produced_steps < steps_cap and not local_stop.is_set() and (stop_event is None or not stop_event.is_set()):
                         pool.sort(key=lambda x: len(x[1]))
-                        for i in range(0, len(pool), bs):
-                            ch = pool[i : i + bs]
+                        for i in range(0, len(pool), chunk_n):
+                            ch = pool[i : i + chunk_n]
                             if not ch or produced_steps >= steps_cap:
                                 break
-                            srcs = [x[0] for x in ch]
-                            tgts = [x[1] for x in ch]
-                            in_b, in_m = encode_utf8_bytes(
-                                srcs,
-                                max_bytes=self.cfg.max_input_bytes,
-                                patch_size=self.cfg.patch_stride,
-                                add_bos_eos=False,
-                                mask_prob=0.0,
-                                device=None,
-                                pin_memory=is_cuda,
-                            )
-                            tg_b, _ = encode_utf8_bytes(
-                                tgts,
-                                max_bytes=self.cfg.broca_max_seq_len,
-                                patch_size=32,
-                                add_bos_eos=True,
-                                mask_prob=0.0,
-                                device=None,
-                                pin_memory=is_cuda,
-                            )
-                            prefetch_q.put((in_b, in_m, tg_b, len(srcs), srcs[0], tgts[0]))
+                            _emit_chunk(ch)
                             produced_steps += 1
                     if not any_item:
                         break
@@ -2767,11 +3366,13 @@ class LanguageCortex:
         loss_start: float | None = None
         ema_loss: float | None = None
         total_samples = 0
+        total_bytes_stream = 0
+        total_packed_rows_stream = 0
         steps_done = 0
         last_sample_text = ""
         last_probe_prompt = ""
         last_probe_target = ""
-        last_probe_t = 0.0
+        last_probe_t = time.perf_counter()
         sync_interval = 16
         loss_window = torch.zeros((), device=self.device, dtype=torch.float32)
         window_count = 0
@@ -2790,10 +3391,12 @@ class LanguageCortex:
                 lr_scale = 0.12 + 0.88 * 0.5 * (1.0 + math.cos(math.pi * prog))
             cur_lr = base_lr * lr_scale
             for pg in opt.param_groups:
-                pg["lr"] = cur_lr
+                pg["lr"] = cur_lr * float(pg.get("_lr_mult", 1.0))
             self._broca_raw.set_peer_lr(scale=lr_scale)
             return cur_lr
 
+        _train_guard = cuda_training_guard()
+        _train_guard.__enter__()
         try:
             with self._op_lock:
                 self._wernicke_raw.train()
@@ -2807,55 +3410,112 @@ class LanguageCortex:
                 item = prefetch_q.get()
                 if item is None:
                     break
-                in_cpu, mask_cpu, tgt_cpu, batch_n, batch_src, batch_tgt = item
+                in_cpu, mask_cpu, tok_cpu, tgt_cpu, doc_cpu, batch_n, batch_bytes, batch_rows, batch_src, batch_tgt = item
                 cur_lr = _set_lr(steps_done)
 
-                in_bytes = in_cpu.to(self.device, non_blocking=is_cuda)
-                in_mask = mask_cpu.to(self.device, non_blocking=is_cuda)
-                tgt_bytes = tgt_cpu.to(self.device, non_blocking=is_cuda)
-
-                if mask_prob > 0.0:
-                    corruptible = in_mask & (in_bytes < 256)
-                    drop = (torch.rand(in_bytes.shape, device=self.device) < mask_prob) & corruptible
-                    in_bytes = torch.where(drop, torch.full_like(in_bytes, 259), in_bytes)
-
+                # Micro-batch + Gradient Accumulation with Automatic OOM Backoff (ZERO CUDA OOM crashes!)
+                n_total_rows = int(in_cpu.shape[0])
+                step_ce_acc = torch.zeros((), device=self.device, dtype=torch.float32)
                 with self._op_lock:
-                    opt.zero_grad(set_to_none=True)
-                    with amp_autocast(self.device):
-                        w_out = self.wernicke(in_bytes, in_mask)
-                        z_cols = self._normalize_z_columns(w_out.reconstructed_columns)
-                        if w_out.patch_columns is not None and w_out.patch_mask is not None:
-                            z_ctx = self._normalize_z_columns(torch.cat([z_cols, w_out.patch_columns], dim=1))
-                            prim_m = torch.ones((z_cols.shape[0], z_cols.shape[1]), dtype=torch.bool, device=self.device)
-                            z_ctx_mask = torch.cat([prim_m, w_out.patch_mask], dim=1)
-                        else:
-                            z_ctx = z_cols
-                            z_ctx_mask = None
-                        ce_loss, aux_loss, z_loss = self._broca_raw.compute_loss(
-                            tgt_bytes,
-                            z_ctx,
-                            memory_mask=z_ctx_mask,
-                            return_components=True,
-                        )
-                        moe_reg = (
-                            float(getattr(self.cfg, "broca_moe_aux_loss_coef", 0.01)) * aux_loss
-                            + float(getattr(self.cfg, "broca_moe_z_loss_coef", 0.001)) * z_loss
-                        ) if self._broca_raw.has_sparse_router else 0.0
-                        loss = ce_loss + moe_reg + self._wernicke_bottleneck_loss(w_out, z_cols)
-                    loss.backward()
-                    torch.nn.utils.clip_grad_norm_(all_params, max_norm=1.0)
-                    opt.step()
-                    self._broca_raw.trained_steps += 1
-                    loss_window += ce_loss.detach().float()
-                    window_count += 1
-                del in_bytes, in_mask, tgt_bytes, w_out, z_cols, z_ctx, z_ctx_mask, ce_loss, aux_loss, z_loss, moe_reg, loss
+                    while True:
+                        opt.zero_grad(set_to_none=True)
+                        step_ce_acc.zero_()
+                        n_chunks = max(1, math.ceil(n_total_rows / float(max(1, cur_micro_bs))))
+                        try:
+                            for c_i in range(n_chunks):
+                                r0 = c_i * cur_micro_bs
+                                r1 = min(n_total_rows, r0 + cur_micro_bs)
+                                in_bytes = in_cpu[r0:r1].to(self.device, non_blocking=is_cuda)
+                                in_mask = mask_cpu[r0:r1].to(self.device, non_blocking=is_cuda)
+                                tgt_bytes = tok_cpu[r0:r1].to(self.device, non_blocking=is_cuda)
+                                packed_tgt_t = tgt_cpu[r0:r1].to(self.device, non_blocking=is_cuda) if tgt_cpu is not None else None
+                                packed_doc_t = doc_cpu[r0:r1].to(self.device, non_blocking=is_cuda) if doc_cpu is not None else None
+
+                                if mask_prob > 0.0:
+                                    corruptible = in_mask & (in_bytes < 256)
+                                    drop = (torch.rand(in_bytes.shape, device=self.device) < mask_prob) & corruptible
+                                    in_bytes = torch.where(drop, torch.full_like(in_bytes, 259), in_bytes)
+
+                                with amp_autocast(self.device):
+                                    if freeze_wernicke:
+                                        with torch.no_grad():
+                                            w_out = self._wernicke_raw(in_bytes, in_mask)
+                                            z_cols = self._normalize_z_columns(w_out.reconstructed_columns)
+                                    else:
+                                        w_out = self.wernicke(in_bytes, in_mask)
+                                        z_cols = self._normalize_z_columns(w_out.reconstructed_columns)
+                                    if w_out.patch_columns is not None and w_out.patch_mask is not None:
+                                        z_ctx = self._normalize_z_columns(torch.cat([z_cols, w_out.patch_columns], dim=1))
+                                        prim_m = torch.ones((z_cols.shape[0], z_cols.shape[1]), dtype=torch.bool, device=self.device)
+                                        z_ctx_mask = torch.cat([prim_m, w_out.patch_mask], dim=1)
+                                    else:
+                                        z_ctx = z_cols
+                                        z_ctx_mask = None
+                                    if packed_tgt_t is not None and packed_doc_t is not None:
+                                        ce_loss, aux_loss, z_loss = self._broca_raw.compute_loss(
+                                            tgt_bytes,
+                                            z_ctx,
+                                            memory_mask=z_ctx_mask,
+                                            return_components=True,
+                                            packed_inputs=tgt_bytes,
+                                            packed_targets=packed_tgt_t,
+                                            doc_ids=packed_doc_t,
+                                        )
+                                    else:
+                                        ce_loss, aux_loss, z_loss = self._broca_raw.compute_loss(
+                                            tgt_bytes,
+                                            z_ctx,
+                                            memory_mask=z_ctx_mask,
+                                            return_components=True,
+                                        )
+                                    moe_reg = (
+                                        float(getattr(self.cfg, "broca_moe_aux_loss_coef", 0.01)) * aux_loss
+                                        + float(getattr(self.cfg, "broca_moe_z_loss_coef", 0.001)) * z_loss
+                                    ) if self._broca_raw.has_sparse_router else 0.0
+                                    w_btl = 0.0 if freeze_wernicke else self._wernicke_bottleneck_loss(w_out, z_cols)
+                                    loss = (ce_loss + moe_reg + w_btl) / float(n_chunks)
+                                    if ewc_anchor is not None and c_i == n_chunks - 1:
+                                        ewc_pen = ewc_anchor.penalty(self._broca_raw)
+                                        loss = loss + ewc_pen
+                                        last_ewc_pen = float(ewc_pen.detach().item())
+                                loss.backward()
+                                step_ce_acc += ce_loss.detach().float() / float(n_chunks)
+                                del in_bytes, in_mask, tgt_bytes, packed_tgt_t, packed_doc_t, w_out, z_cols, z_ctx, z_ctx_mask, ce_loss, aux_loss, z_loss, moe_reg, loss
+
+                            torch.nn.utils.clip_grad_norm_(all_params, max_norm=1.0)
+                            opt.step()
+                            self._broca_raw.trained_steps += 1
+                            loss_window += step_ce_acc
+                            window_count += 1
+                            break
+                        except torch.cuda.OutOfMemoryError:
+                            opt.zero_grad(set_to_none=True)
+                            gc.collect()
+                            if is_cuda:
+                                torch.cuda.empty_cache()
+                            if cur_micro_bs <= 1:
+                                raise
+                            cur_micro_bs = max(1, cur_micro_bs // 2)
+                            if hasattr(self._broca_raw, "set_checkpoint_every_n_layers"):
+                                self._broca_raw.set_checkpoint_every_n_layers(1)
+                            oom_recoveries += 1
                 if is_cuda:
                     cuda_ev_ring[ev_slot].record()
                     ev_slot = (ev_slot + 1) % len(cuda_ev_ring)
                     ev_armed += 1
 
                 total_samples += batch_n
+                total_bytes_stream += batch_bytes
+                total_packed_rows_stream += max(1, batch_rows)
                 steps_done += 1
+                el_s = max(1e-6, time.perf_counter() - t0)
+                self.last_train_throughput = {
+                    "samples_per_sec": round(total_samples / el_s, 2),
+                    "bytes_per_sec": round(total_bytes_stream / el_s, 1),
+                    "sequence_packing": use_packing,
+                    "pack_ratio": round(float(total_samples) / float(max(1, total_packed_rows_stream)), 2),
+                    "ewc_penalty": round(last_ewc_pen, 6),
+                }
 
                 if steps_done == 1 or window_count >= sync_interval or steps_done >= steps_cap:
                     avg_val = float((loss_window / float(max(1, window_count))).item())
@@ -2874,10 +3534,9 @@ class LanguageCortex:
                     fresh_probe = False
                     now_p = time.perf_counter()
                     if (
-                        steps_done == 16
-                        or steps_done % 256 == 0
-                        or steps_done == steps_cap
-                        or (now_p - last_probe_t) >= 4.5
+                        (steps_done % 256 == 0)
+                        or (steps_done == steps_cap)
+                        or ((now_p - last_probe_t) >= 60.0)
                     ):
                         probe_src = batch_src or "Język polski ma bogatą gramatykę i poprawną składnię."
                         probe_tgt = batch_tgt or probe_src
@@ -2901,7 +3560,7 @@ class LanguageCortex:
                                 )
                             gen = self.decode_columns(
                                 p_cols,
-                                max_new_bytes=min(384, self.cfg.broca_max_new_bytes, self.cfg.broca_max_seq_len - 2),
+                                max_new_bytes=min(160, self.cfg.broca_max_new_bytes, self.cfg.broca_max_seq_len - 2),
                                 temperature=0.72,
                                 memory_mask=p_mask,
                             )
@@ -2940,6 +3599,8 @@ class LanguageCortex:
                 if checkpoint_callback is not None and checkpoint_every > 0 and steps_done % checkpoint_every == 0:
                     checkpoint_callback()
         finally:
+            if hasattr(self._broca_raw, "set_checkpoint_every_n_layers"):
+                self._broca_raw.set_checkpoint_every_n_layers(prev_ckpt_n)
             local_stop.set()
             while not prefetch_q.empty():
                 try:
@@ -2956,6 +3617,8 @@ class LanguageCortex:
                 self._broca_raw._update_fluency(ema_loss)
 
             with self._op_lock:
+                for p, req in wernicke_prev_grad:
+                    p.requires_grad_(req)
                 self._broca_raw.set_peer_lr(scale=1.0)
                 opt.zero_grad(set_to_none=True)
                 del opt
@@ -2964,19 +3627,26 @@ class LanguageCortex:
                 if steps_done > 0:
                     self.lora_updates_count += 1
                 self._refresh_status()
+            gc.collect()
             if is_cuda:
                 torch.cuda.synchronize()
                 torch.cuda.empty_cache()
+            _train_guard.__exit__(None, None, None)
 
+        el_total = max(1e-6, time.perf_counter() - t0)
         return {
             "trained": steps_done > 0,
             "steps": steps_done,
             "samples": total_samples,
+            "samples_per_sec": round(total_samples / el_total, 2),
             "loss_start": round(float(loss_start if loss_start is not None else self._broca_raw.last_loss), 4),
             "loss_end": round(float(ema_loss if ema_loss is not None else self._broca_raw.last_loss), 4),
             "fluency": self._broca_raw.fluency_score,
             "sample_preview": last_sample_text,
-            "duration_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "duration_ms": round(el_total * 1000.0, 2),
+            "oom_recoveries": oom_recoveries,
+            "final_micro_batch": cur_micro_bs,
+            "ewc_penalty": round(last_ewc_pen, 6),
         }
 
     # ── Minimal Query Cleaning & Sensory Splitting for brain/web_learner.py ──

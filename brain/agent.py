@@ -6,6 +6,7 @@ import os
 import re
 import threading
 import time
+import weakref
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Iterator
@@ -13,15 +14,32 @@ from typing import Any, Iterator
 import torch
 import torch.nn.functional as F
 
+from .basal_ganglia import ACTION_SILENCE, ACTION_SPEAK
 from .broca_llm import LocalPolishBrocaLLM
+from .developmental_trainer import (
+    AgeStageSpec,
+    DEVELOPMENTAL_STAGES,
+    DevelopmentalTrainer,
+    EWCAnchor,
+    PHASE_TO_STAGE,
+    STAGE_ORDER,
+    STAGE_TO_PHASE_NUM,
+    evaluate_30_tasks,
+)
+from .neuroscale import MemoryWatchdog, resolve_scaling_profile, validate_profile_hardware
 from .living_brain import LivingBrainEngine, NeuromodulatorState, trim_process_ram
 from .teacher_distill import (
+    BUILT_IN_IGNORANCE_PAIRS,
+    BUILT_IN_THOUGHT_REASONING_PAIRS,
     count_reasoning_dialogues,
     count_teacher_dialogues,
     is_ai_corporate_reply,
+    load_multiturn_training_pairs,
     load_reasoning_records,
+    load_task_execution_pairs,
     load_teacher_dialogues,
     run_bielik_reasoning_subprocess,
+    run_bielik_tasks_subprocess,
     run_bielik_teacher_subprocess,
 )
 from .config import BrainConfig
@@ -39,20 +57,25 @@ from .fact_sources import (
     get_fact_engram_texts,
 )
 from .hippocampus import Hippocampus
-from .language_cortex import LanguageCortex, _strip_pl
+from .language_cortex import LanguageCortex, _strip_pl, parse_thought_and_answer
+from .memory_optimizer import configure_vram_limit
 from .neural_language import format_verbatim_broca_prompt
 from .corpus_fetcher import load_corpus_2hop_facts, load_corpus_qa_pairs
 from .language_trainer import (
+    BASE_HUMAN_DIALOGUES,
     _short_answer_from_fact,
     PARQUET_CORPORA_CATALOG,
+    build_dialogue_qa_pairs,
     ensure_parquet_corpora,
     inspect_parquet_corpus,
     iter_parquet_polish_pairs,
     iter_processed_corpus_pairs,
+    iter_stage1_polish_stream,
     list_parquet_corpora,
     try_prefrontal_math,
 )
 from .neural_cortex import BiologicalAssociativeCortex
+from .unified_cortical_engine import UnifiedCorticalEngine
 from .sensory_wernicke import configure_torch_backend
 from .sleep_engine import SleepEngine, SleepReport
 from .web_learner import (
@@ -67,6 +90,39 @@ from .web_learner import (
 )
 
 CHECKPOINT_VERSION = "tokenless_bio_v1"
+
+UNIFIED_TRAINING_PRESETS: dict[str, dict[str, Any]] = {
+    "fast": {
+        "label": "Szybki test (~5 min)",
+        "parquet_steps": 120,
+        "dialogue_epochs": 15,
+        "use_bielik": False,
+        "phase1_target_loss": 1.25,
+        "dialogue_target_loss": 0.80,
+        "bielik_reasoning_samples": 24,
+        "bielik_task_samples": 24,
+    },
+    "standard": {
+        "label": "Trening właściwy (~45–60 min)",
+        "parquet_steps": 4000,
+        "dialogue_epochs": 85,
+        "use_bielik": True,
+        "phase1_target_loss": 1.15,
+        "dialogue_target_loss": 0.65,
+        "bielik_reasoning_samples": 96,
+        "bielik_task_samples": 72,
+    },
+    "overnight": {
+        "label": "Pełny / Nocny (kilka godzin)",
+        "parquet_steps": 12000,
+        "dialogue_epochs": 120,
+        "use_bielik": True,
+        "phase1_target_loss": 1.05,
+        "dialogue_target_loss": 0.55,
+        "bielik_reasoning_samples": 180,
+        "bielik_task_samples": 144,
+    },
+}
 
 PIPELINE_STAGE_ORDER: tuple[tuple[str, str], ...] = (
     ("parquet", "1. Korpus Parquet (polszczyzna i gramatyka)"),
@@ -173,15 +229,7 @@ class SleepingBrain:
         self.state_dir.mkdir(parents=True, exist_ok=True)
 
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        if self.device.type == "cuda":
-            # Hard-cap per-process CUDA memory to 75% on <=18 GB GPUs so Windows WDDM
-            # NEVER silently spills VRAM into System RAM (leaves ~4 GB for OS + browser).
-            try:
-                total_gb = torch.cuda.get_device_properties(0).total_memory / (1024.0 ** 3)
-                if total_gb <= 18.0:
-                    torch.cuda.set_per_process_memory_fraction(0.75, 0)
-            except Exception:
-                pass
+        self._vram_limit_gb = configure_vram_limit(float(self.cfg.max_vram_gb))["max_vram_gb"]
         self.lock = threading.RLock()
 
         # Core biological brain organs
@@ -194,8 +242,33 @@ class SleepingBrain:
             device=self.device,
             bio_synapse_dtype=self.cfg.bio_synapse_dtype,
         )
-        self.cortex = BiologicalAssociativeCortex(self.cfg, self.device)
-        self.concept_cortex = self.cortex  # attribute alias for external callers
+        self.cortical_engine = UnifiedCorticalEngine(self.cfg, self.device, self._vram_limit_gb)
+        self.scaling_profile = resolve_scaling_profile(getattr(self.cfg, "neuroscale_profile", "COMPACT"))
+        self.profile_validation = validate_profile_hardware(self.scaling_profile)
+        self.memory_watchdog = MemoryWatchdog(
+            max_vram_gb=float(self.cfg.max_vram_gb),
+            max_ram_gb=float(self.cfg.max_ram_gb),
+            max_pinned_gb=float(self.cfg.max_pinned_ram_gb),
+        )
+        self.stage_gates: dict[str, Any] = {}
+        self._dev_trainer: DevelopmentalTrainer | None = None
+        self.last_eval_30: dict[str, Any] | None = None
+        self.unified_training_state: dict[str, Any] = {
+            "active": False,
+            "mode": "full",
+            "current_phase": 0,
+            "current_stage": str(getattr(self.cfg, "brain_age_stage", "5y")),
+            "overall_pct": 0.0,
+            "elapsed_sec": 0.0,
+            "status_text": "Gotowy do uruchomienia",
+            "phases": [
+                {"phase": 1, "stage": "2y", "name": "Faza 1 · Język", "status": "pending", "loss": None, "summary": ""},
+                {"phase": 2, "stage": "5y", "name": "Faza 2 · Pamięć", "status": "pending", "loss": None, "summary": ""},
+                {"phase": 3, "stage": "8y", "name": "Faza 3 · Myślenie", "status": "pending", "loss": None, "summary": ""},
+                {"phase": 4, "stage": "12y", "name": "Faza 4 · Zadania", "status": "pending", "loss": None, "summary": ""},
+            ],
+            "live_probes": [],
+        }
         self.language_cortex = LanguageCortex(
             cfg=self.cfg,
             device=self.device,
@@ -226,6 +299,7 @@ class SleepingBrain:
         self.total_sleeps: int = 0
         self.auto_sleep: bool = True
         self.auto_web: bool = True
+        self._last_auto_sleep_ts: float = 0.0
         self._active_op: str | None = None
 
         # Active Web Study state (visible live in UI)
@@ -283,17 +357,12 @@ class SleepingBrain:
 
         # Dynamically growing zero-backprop Living Brain (M1 L1-L3/Assoc, M2 dynamic, M4 curiosity, NA/DA/ACh)
         # Background spontaneous theta/gamma clock runs continuously via non-blocking lock.acquire(blocking=False)
-        self.living_brain = LivingBrainEngine(
-            sensory_dim=512,
-            target_device="gpu" if self.device.type == "cuda" else "ram",
-            memory_budget_mb=4096.0,
-            start_background_clock=True,
-            bio_synapse_dtype=self.cfg.bio_synapse_dtype,
-        )
         self.living_brain.set_idle_callback(self._on_background_clock_tick)
+        weakref.finalize(self, self.living_brain._stop_event.set)
 
         if not self.load_state():
             self._seed_initial_knowledge()
+        self.living_brain.start_spontaneous_clock()
 
         if load_language_mode == "sync":
             self.language_cortex.load_sync()
@@ -303,6 +372,9 @@ class SleepingBrain:
             self.language_cortex.load_async()
             if self.broca_llm is not None:
                 self.broca_llm.load_async()
+        gc.collect()
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
 
     @property
     def brain_log(self) -> list[dict[str, Any]]:
@@ -447,19 +519,20 @@ class SleepingBrain:
         # 3) Local synaptic consolidation in BiologicalAssociativeCortex W_rec (@torch.no_grad())
         cortex_stats: dict[str, Any] = {}
         try:
-            with torch.no_grad():
-                sdr_a_f = F.normalize(sdr_a.to(device=self.device, dtype=torch.float32).reshape(-1), dim=-1, eps=1e-6)
-                sdr_c_f = F.normalize(sdr_c.to(device=self.device, dtype=torch.float32).reshape(-1), dim=-1, eps=1e-6)
-                t_sdr_f = F.normalize(thought_sdr.to(device=self.device, dtype=torch.float32).reshape(-1), dim=-1, eps=1e-6)
-                sdrs_triple = torch.stack([sdr_a_f, sdr_c_f, t_sdr_f], dim=0)
-                w_dt = next(self.language_cortex._wernicke_raw.parameters()).dtype
-                cols_triple = self.language_cortex._wernicke_raw.sdr_to_columns(sdrs_triple.to(dtype=w_dt))
-                cortex_stats = self.cortex.learn_local(
-                    sensory_columns=cols_triple,
-                    z_batch=sdrs_triple,
-                    steps=1,
-                    noise_std=0.01,
-                )
+            with self.lock:
+                with torch.no_grad():
+                    sdr_a_f = F.normalize(sdr_a.to(device=self.device, dtype=torch.float32).reshape(-1), dim=-1, eps=1e-6)
+                    sdr_c_f = F.normalize(sdr_c.to(device=self.device, dtype=torch.float32).reshape(-1), dim=-1, eps=1e-6)
+                    t_sdr_f = F.normalize(thought_sdr.to(device=self.device, dtype=torch.float32).reshape(-1), dim=-1, eps=1e-6)
+                    sdrs_triple = torch.stack([sdr_a_f, sdr_c_f, t_sdr_f], dim=0)
+                    w_dt = next(self.language_cortex._wernicke_raw.parameters()).dtype
+                    cols_triple = self.language_cortex._wernicke_raw.sdr_to_columns(sdrs_triple.to(dtype=w_dt))
+                    cortex_stats = self.cortex.learn_local(
+                        sensory_columns=cols_triple,
+                        z_batch=sdrs_triple,
+                        steps=1,
+                        noise_std=0.01,
+                    )
         except Exception:
             pass
 
@@ -516,6 +589,18 @@ class SleepingBrain:
         finally:
             self._dmn_running.clear()
 
+    @property
+    def cortex(self) -> BiologicalAssociativeCortex:
+        return self.cortical_engine.associative
+
+    @property
+    def concept_cortex(self) -> BiologicalAssociativeCortex:
+        return self.cortex
+
+    @property
+    def living_brain(self) -> LivingBrainEngine:
+        return self.cortical_engine.clock
+
     def _on_background_clock_tick(self) -> None:
         """
         Invoked from LivingBrainEngine's existing background clock thread (`start_background_clock=True`).
@@ -536,9 +621,14 @@ class SleepingBrain:
         if (now - self._last_dmn_think_ts) < think_interval:
             return
 
-        # Auto-consolidate accumulated short-term thoughts when idle
+        # Auto-consolidate accumulated short-term thoughts OR high homeostatic sleep pressure when idle
         max_st = int(getattr(self.cfg, "dmn_max_short_term_auto_sleep", 16))
-        if self.auto_sleep and max_st > 0 and len(self.hippocampus.short_term) >= max_st:
+        short_term_full = max_st > 0 and len(self.hippocampus.short_term) >= max_st
+        bio_pressure_high = (
+            float(self.living_brain.sleep_pressure) >= 0.95
+            and (now - float(self._last_auto_sleep_ts)) >= 120.0
+        )
+        if self.auto_sleep and (short_term_full or bio_pressure_high):
             auto_t = getattr(self, "_dmn_auto_sleep_thread", None)
             if auto_t is None or not auto_t.is_alive():
                 def _bg_sleep() -> None:
@@ -553,6 +643,7 @@ class SleepingBrain:
                     except Exception:
                         pass
 
+                self._last_auto_sleep_ts = now
                 self._dmn_auto_sleep_thread = threading.Thread(
                     target=_bg_sleep, daemon=True, name="dmn-auto-sleep"
                 )
@@ -825,29 +916,32 @@ class SleepingBrain:
         current_msg: str,
         recalled_facts: list[str] | None = None,
         max_turns: int = 5,
+        include_history: bool = True,
     ) -> str:
         """
-        Build a lossless multi-turn UTF-8 byte prompt (with recalled Hippocampus facts)
-        so Broca can read literal details without losing them inside Z* compression.
+        Build a verbatim prompt ONLY if explicitly enabled (disabled in biological mode so Broca
+        receives strictly cortical Z_ctx columns with zero raw text leakage).
         """
+        if not bool(getattr(self.cfg, "broca_use_verbatim_prompt", False)):
+            return ""
         cur = (current_msg or "").strip()
         if not cur:
             return ""
-        with self.lock:
-            recent = list(self.working_chat[-(max_turns * 2 + 1) :])
-        if recent and recent[-1].get("role") == "user" and str(recent[-1].get("content", "")).strip() == cur:
-            recent = recent[:-1]
-        recent = recent[-(max_turns * 2) :]
-
         lines: list[str] = []
-        for item in recent:
-            role_tag = "U" if item.get("role") == "user" else "A"
-            txt = re.sub(r"\s+", " ", str(item.get("content", "")).strip())
-            if not txt:
-                continue
-            if len(txt) > 200:
-                txt = txt[:197].rstrip() + "..."
-            lines.append(f"{role_tag}: {txt}")
+        if include_history and max_turns > 0:
+            with self.lock:
+                recent = list(self.working_chat[-(max_turns * 2 + 1) :])
+            if recent and recent[-1].get("role") == "user" and str(recent[-1].get("content", "")).strip() == cur:
+                recent = recent[:-1]
+            recent = recent[-(max_turns * 2) :]
+            for item in recent:
+                role_tag = "U" if item.get("role") == "user" else "A"
+                txt = re.sub(r"\s+", " ", str(item.get("content", "")).strip())
+                if not txt:
+                    continue
+                if len(txt) > 200:
+                    txt = txt[:197].rstrip() + "..."
+                lines.append(f"{role_tag}: {txt}")
         lines.append(f"U: {cur}")
         lines.append("A:")
         raw_ctx = "\n".join(lines) + " "
@@ -906,18 +1000,81 @@ class SleepingBrain:
                     ("kim jestem", f"Jesteś {name} i rozmawiasz teraz ze mną."),
                 ]
 
-        # 3. Direct user memory teaching ("zapamiętaj że X to Y" / "zapamiętaj że ...")
-        m_rem = re.match(r"^(?:zapami[eę]taj|pami[eę]taj)\s*,?\s*(?:[zż]e\s+)?(.{6,200})$", s, flags=re.IGNORECASE)
+        # 3. Direct user memory teaching ("zapamiętaj że X to Y" / "zapamiętaj: moim ulubionym X jest Y" / personal facts)
+        m_rem = re.match(r"^(?:zapami[eę]taj|pami[eę]taj)\s*[:,]?\s*(?:[zż]e\s+)?(.{6,200})$", s, flags=re.IGNORECASE)
+        fact_src = m_rem.group(1).strip().rstrip(".") if m_rem else s.rstrip(".")
+        pairs: list[tuple[str, str]] = []
         if m_rem:
-            fact = m_rem.group(1).strip().rstrip(".")
-            pairs = [(s, f"Zapamiętałem: {fact}.")]
-            if " to " in fact.lower():
-                subj, pred = re.split(r"\s+to\s+", fact, maxsplit=1, flags=re.IGNORECASE)
+            pairs.append((s, f"Zapamiętałem: {fact_src}."))
+
+        # Personal attribute: "moim ulubionym kolorem jest kobaltowy niebieski" / "moja ulubiona ksiazka to ..."
+        m_fav = re.search(
+            r"\b(?:moim|moj[aąe])\s+ulubion(?:ym|y|a|ą|e)\s+([a-ząćęłńóśźż0-9\- ]{2,32}?)\s+(?:jest|to)\s+(.{2,80})$",
+            fact_src,
+            flags=re.IGNORECASE,
+        )
+        if m_fav:
+            attr_raw = m_fav.group(1).strip().lower()
+            val = m_fav.group(2).strip().rstrip(".")
+            if not pairs:
+                pairs.append((s, f"Zapamiętałem! Twoim ulubionym ({attr_raw}) jest {val}."))
+            # Map common Polish instrumental -> nominative forms for natural recall questions
+            inst_to_nom = {
+                "kolorem": ("kolor", "jaki jest mój ulubiony kolor", f"Twoim ulubionym kolorem jest {val}."),
+                "zwierzęciem": ("zwierzę", "jakie jest moje ulubione zwierzę", f"Twoim ulubionym zwierzęciem jest {val}."),
+                "zwierzeciem": ("zwierzę", "jakie jest moje ulubione zwierzę", f"Twoim ulubionym zwierzęciem jest {val}."),
+                "językiem": ("język", "jaki jest mój ulubiony język", f"Twoim ulubionym językiem jest {val}."),
+                "jezykiem": ("język", "jaki jest mój ulubiony język", f"Twoim ulubionym językiem jest {val}."),
+                "filmem": ("film", "jaki jest mój ulubiony film", f"Twoim ulubionym filmem jest {val}."),
+                "jedzeniem": ("jedzenie", "jakie jest moje ulubione jedzenie", f"Twoim ulubionym jedzeniem jest {val}."),
+                "daniem": ("danie", "jakie jest moje ulubione danie", f"Twoim ulubionym daniem jest {val}."),
+                "sportem": ("sport", "jaki jest mój ulubiony sport", f"Twoim ulubionym sportem jest {val}."),
+                "miastem": ("miasto", "jakie jest moje ulubione miasto", f"Twoim ulubionym miastem jest {val}."),
+            }
+            if attr_raw in inst_to_nom:
+                nom, q_nat, a_nat = inst_to_nom[attr_raw]
+                pairs.append((q_nat, a_nat))
+                pairs.append((_strip_pl(q_nat), a_nat))
+                pairs.append((f"ulubiony {nom}", a_nat))
+            else:
+                ans_gen = f"Twoim ulubionym ({attr_raw}) jest {val}."
+                pairs.append((f"jaki jest mój ulubiony {attr_raw}", ans_gen))
+                pairs.append((f"co jest moim ulubionym {attr_raw}", ans_gen))
+            return pairs
+
+        # Residence / age ("mieszkam w Warszawie", "mam 25 lat")
+        m_live = re.search(r"\bmieszkam\s+w\s+([A-ZĄĆĘŁŃÓŚŹŻa-ząćęłńóśźż0-9\- ]{2,40})", fact_src, flags=re.IGNORECASE)
+        if m_live:
+            city = m_live.group(1).strip().rstrip(".,!")
+            if not pairs:
+                pairs.append((s, f"Zapamiętałem, że mieszkasz w {city}."))
+            pairs.append(("gdzie mieszkam", f"Mieszkasz w {city}."))
+            pairs.append(("gdzie ja mieszkam", f"Mieszkasz w {city}."))
+            return pairs
+
+        m_age = re.search(r"\bmam\s+(\d{1,3})\s+lat[a]?\b", fact_src, flags=re.IGNORECASE)
+        if m_age:
+            age = m_age.group(1)
+            if not pairs:
+                pairs.append((s, f"Zapamiętałem, że masz {age} lat."))
+            pairs.append(("ile mam lat", f"Masz {age} lat."))
+            return pairs
+
+        if m_rem:
+            if " to " in fact_src.lower():
+                subj, pred = re.split(r"\s+to\s+", fact_src, maxsplit=1, flags=re.IGNORECASE)
                 subj = subj.strip()
                 pred = pred.strip()
                 if 2 <= len(subj) <= 48 and len(pred) >= 4:
                     pairs.append((f"co to jest {subj.lower()}", f"{subj} to {pred}."))
                     pairs.append((f"co to {subj.lower()}", f"{subj} to {pred}."))
+            elif " jest " in fact_src.lower():
+                subj, pred = re.split(r"\s+jest\s+", fact_src, maxsplit=1, flags=re.IGNORECASE)
+                subj = subj.strip()
+                pred = pred.strip()
+                if 2 <= len(subj) <= 48 and len(pred) >= 3:
+                    pairs.append((f"co to jest {subj.lower()}", f"{subj} jest {pred}."))
+                    pairs.append((f"czym jest {subj.lower()}", f"{subj} jest {pred}."))
             return pairs
 
         return []
@@ -962,6 +1119,7 @@ class SleepingBrain:
                 "cuda_version": torch.version.cuda,
                 "torch_version": torch.__version__,
                 "vram_total_mb": round(props.total_memory / (1024 * 1024), 1),
+                "vram_limit_gb": self._vram_limit_gb,
                 "vram_allocated_mb": round(torch.cuda.memory_allocated(0) / (1024 * 1024), 2),
                 "vram_reserved_mb": round(torch.cuda.memory_reserved(0) / (1024 * 1024), 2),
             }
@@ -971,9 +1129,30 @@ class SleepingBrain:
             "cuda_version": None,
             "torch_version": torch.__version__,
             "vram_total_mb": 0.0,
+            "vram_limit_gb": self._vram_limit_gb,
             "vram_allocated_mb": 0.0,
             "vram_reserved_mb": 0.0,
         }
+
+    def shutdown(self) -> None:
+        """Cleanly stop background threads (LivingBrainClock, study/pipeline) and release resources."""
+        try:
+            self.stop_study()
+        except Exception:
+            pass
+        try:
+            self.living_brain.stop_spontaneous_clock()
+        except Exception:
+            pass
+        try:
+            self.language_cortex.shutdown()
+        except Exception:
+            pass
+        if self.broca_llm is not None:
+            try:
+                self.broca_llm.shutdown()
+            except Exception:
+                pass
 
     def _sampling_temperature(self) -> float:
         # Centered at broca_temperature (0.55) to avoid random word distortion while staying stochastic
@@ -1259,12 +1438,21 @@ class SleepingBrain:
             self._study_stop_event.clear()
             self.training_dialogue_feed.clear()
             self.state_mode = "STUDYING"
+
+        def _worker() -> None:
+            try:
+                self.run_concept_synthesis_course(consolidate=True, _op_acquired=True, _from_nested=False)
+            except Exception as exc:
+                self._log("ERROR", f"Błąd kursu syntezy pojęć: {exc}")
+            finally:
+                with self.lock:
+                    self.study_state["active"] = False
+                    if self.state_mode == "STUDYING":
+                        self.state_mode = "AWAKE"
+                self._release_op("study")
+
         try:
-            t = threading.Thread(
-                target=self.run_concept_synthesis_course,
-                kwargs={"consolidate": True, "_op_acquired": True, "_from_nested": False},
-                daemon=True,
-            )
+            t = threading.Thread(target=_worker, daemon=True)
             t.start()
         except Exception:
             with self.lock:
@@ -1497,17 +1685,26 @@ class SleepingBrain:
             self._study_stop_event.clear()
             self.training_dialogue_feed.clear()
             self.state_mode = "STUDYING"
+
+        def _worker() -> None:
+            try:
+                self.run_fact_knowledge_study(
+                    fetch_wiki_featured=fetch_wiki_featured,
+                    train_epochs=train_epochs,
+                    consolidate=True,
+                    _op_acquired=True,
+                )
+            except Exception as exc:
+                self._log("ERROR", f"Błąd nauki Bazy Faktów: {exc}")
+            finally:
+                with self.lock:
+                    self.study_state["active"] = False
+                    if self.state_mode == "STUDYING":
+                        self.state_mode = "AWAKE"
+                self._release_op("study")
+
         try:
-            t = threading.Thread(
-                target=self.run_fact_knowledge_study,
-                kwargs={
-                    "fetch_wiki_featured": fetch_wiki_featured,
-                    "train_epochs": train_epochs,
-                    "consolidate": True,
-                    "_op_acquired": True,
-                },
-                daemon=True,
-            )
+            t = threading.Thread(target=_worker, daemon=True)
             t.start()
         except Exception:
             with self.lock:
@@ -2012,8 +2209,11 @@ class SleepingBrain:
 
     def stop_study(self) -> None:
         self._study_stop_event.set()
-        if self.study_state["active"]:
-            self.study_state["current_action"] = "Zatrzymywanie nauki..."
+        with self.lock:
+            if self.study_state.get("active"):
+                self.study_state["current_action"] = "Zatrzymywanie nauki..."
+            if self.unified_training_state.get("active"):
+                self.unified_training_state["status_text"] = "Zatrzymywanie..."
 
     def study_topic_online(
         self,
@@ -4177,41 +4377,18 @@ class SleepingBrain:
         recent_topic = self._extract_recent_topic() if is_followup else ""
         ctx_text = self._build_conversation_context_text(msg)
         has_recent_chat = bool(ctx_text)
+        # Only prepend multi-turn chat history to the verbatim prompt on follow-ups or short contextual turns;
+        # standalone factual/known questions get a clean focused prompt `U: <msg>\nA: ` (strictly NO preview_label reading!).
+        use_hist_in_vp = bool(
+            (is_followup or (has_recent_chat and not is_factual_q and q_fam < 0.72 and not conv_pairs))
+        )
         pre_recalled_facts: list[str] = []
-        if not is_smalltalk and len(msg.strip()) >= 4:
-            try:
-                with self.lock:
-                    pre_rec = self.hippocampus.recall_all_banks(
-                        query_sdr=w_out.sdr[0],
-                        current_day=self.day,
-                        top_hippo=2,
-                        top_semantic=3,
-                        top_rem=1,
-                        min_sim=0.46,
-                    )
-                cand_snippets: list[tuple[float, str]] = []
-                for bank_k in ("semantic", "hippocampus", "rem"):
-                    b_dict = pre_rec.get(bank_k) or {}
-                    for sc, lbl in zip(b_dict.get("scores") or [], b_dict.get("labels") or []):
-                        s_lbl = re.sub(r"\s+", " ", str(lbl or "")).strip()
-                        if (
-                            len(s_lbl) >= 20
-                            and not s_lbl.startswith("__")
-                            and s_lbl.lower() != msg.strip().lower()
-                        ):
-                            cand_snippets.append((float(sc), s_lbl))
-                cand_snippets.sort(key=lambda item: item[0], reverse=True)
-                seen_sn: set[str] = set()
-                for _sc, sn in cand_snippets:
-                    sk = sn[:60].lower()
-                    if sk not in seen_sn:
-                        seen_sn.add(sk)
-                        pre_recalled_facts.append(sn[:180])
-                    if len(pre_recalled_facts) >= 2:
-                        break
-            except Exception:
-                pre_recalled_facts = []
-        verbatim_prompt = self._build_verbatim_broca_prompt(msg, recalled_facts=pre_recalled_facts)
+        verbatim_prompt = self._build_verbatim_broca_prompt(
+            msg,
+            recalled_facts=pre_recalled_facts,
+            max_turns=3 if use_hist_in_vp else 0,
+            include_history=use_hist_in_vp,
+        )
         can_auto_web = (
             self.auto_web
             and q_fam < 0.78
@@ -4274,40 +4451,44 @@ class SleepingBrain:
             except Exception:
                 pass
 
-        # Step Living Brain (M1/M2/M4) BEFORE cortical deliberation so its growing associative state,
-        # top-3 M2 traces, neuromodulators (NA/DA/ACh), and M4 curiosity directly steer Z* and Broca!
+        # Query Trisynaptic Hippocampus Circuit (EC -> ProceduralHashDG -> CA3 -> CA1)
+        ca3_rec = self.hippocampus.circuit.retrieve(w_out.sdr[0])
+        ca1_nov = float(ca3_rec["ca1_novelty"])
+        ca3_conf = float(ca3_rec["ca3_confidence"])
+
+        # Step Living Brain (M1/M2/M4 + 4-channel NeuromodulatorBus) BEFORE cortical deliberation
         lb_tel = None
         lb_neuromod: NeuromodulatorState | None = None
         living_assoc_vec: torch.Tensor | None = None
         lb_note = ""
         try:
-            lb_tel = self.living_brain.cognitive_step(
-                sensory_vec=w_out.columns[0],
-                external_valence=0.35 if conv_pairs else (0.25 if q_fam >= 0.42 else -0.10),
-                allow_growth=True,
-                spontaneous=False,
+            lb_tel, living_assoc_vec = self.cortical_engine.wake(
+                w_out.columns[0],
+                valence=0.35 if conv_pairs else (0.25 if q_fam >= 0.42 else -0.10),
                 pinned=bool(conv_pairs),
+                ca1_novelty=ca1_nov,
             )
             nm = lb_tel.neuromodulators
             lb_neuromod = NeuromodulatorState(
                 noradrenaline=float(nm.get("noradrenaline", self.living_brain.neuromod.noradrenaline)),
                 dopamine=float(nm.get("dopamine", self.living_brain.neuromod.dopamine)),
                 acetylcholine=float(nm.get("acetylcholine", self.living_brain.neuromod.acetylcholine)),
+                serotonin=float(nm.get("serotonin", self.living_brain.neuromod.serotonin)),
+                ca1_novelty=ca1_nov,
             )
-            living_assoc_vec = self.living_brain.get_cortical_association_vector(top_k_m2=3)
             ng_txt = f" · +Neurogeneza({lb_tel.neurons_added})" if lb_tel.neurons_added > 0 else ""
             exp_txt = " · Eksploracja M4" if lb_tel.boredom_exploration else ""
             pin_txt = " · [M2 pinned]" if conv_pairs else ""
             lb_note = (
                 f"Living Brain M1/M2/M4 → Z*: PE={lb_tel.surprise:.3f}, ciekawość={lb_tel.intrinsic_curiosity:.2f}, "
-                f"NA={lb_neuromod.noradrenaline:.2f} DA={lb_neuromod.dopamine:.2f} ACh={lb_neuromod.acetylcholine:.2f}"
+                f"NE={lb_neuromod.noradrenaline:.2f} DA={lb_neuromod.dopamine:.2f} "
+                f"ACh={lb_neuromod.acetylcholine:.2f} 5-HT={lb_neuromod.serotonin:.2f} CA1nov={ca1_nov:.2f}"
                 f"{ng_txt}{exp_txt}{pin_txt}"
             )
         except Exception:
             pass
 
-        # Check Hippocampus similarity too: if the brain DOES have a strong memory in Hippocampus,
-        # let System-2 deliberation answer instead of prematurely triggering uncertainty!
+        # Continuous Hippocampus & familiarity evidence (pure tensor similarity, ZERO manual keyword OOD rules!)
         hippo_best_sim = 0.0
         if engram_bank is not None and engram_bank.shape[0] > 0:
             try:
@@ -4321,65 +4502,58 @@ class SleepingBrain:
             except Exception:
                 hippo_best_sim = 0.0
 
-        # Tiered uncertainty / OOD gate (100% neural Broca decoding):
-        # Allow open-ended, hypothetical, creative, and multi-turn conversational questions into System-2
-        # deliberation; block only hard gibberish, unknown factual queries, and unknown direct personal queries.
+        # Fuse CA3 circuit confidence, engram bank recall, and Wernicke familiarity into continuous evidence
+        has_fam_bank = self.language_cortex._known_q_sdrs.shape[0] > 0
+        eff_ca3_conf = max(ca3_conf, hippo_best_sim, float(q_fam) if has_fam_bank else 0.70)
+        if conv_pairs or auto_web_adapted:
+            eff_ca3_conf = max(eff_ca3_conf, 0.90)
+        eff_ca1_nov = min(ca1_nov, max(0.0, 1.0 - eff_ca3_conf))
+        sensory_coherence = max(0.0, min(1.0, sum(1 for ch in msg if ch.isalpha() or ch.isspace()) / float(max(1, len(msg)))))
+        wm_strength = min(1.0, float(wm_count) / 4.0) if has_recent_chat else 0.0
+
+        # Thalamo-Basal Ganglia Loop (D1 Go / D2 No-Go + 5-HT THINK loop):
+        # Replaces ALL manual OOD if-rules (`is_hard_gibberish`, `is_unknown_fact`, `is_direct_personal_q`)!
+        bg_decision, lb_tel_post, living_assoc_post = self.cortical_engine.deliberate_and_decide(
+            w_out.columns[0],
+            ca1_novelty=eff_ca1_nov,
+            ca3_confidence=eff_ca3_conf,
+            sensory_coherence=sensory_coherence,
+            working_mem_strength=wm_strength,
+            motor_atonia=False,
+        )
+        if living_assoc_post is not None:
+            living_assoc_vec = living_assoc_post
+        if lb_tel_post is not None:
+            lb_tel = lb_tel_post
+
         ood_note = ""
         critique_notes: list[str] = []
         used_temp = temp
-        has_fam_bank = self.language_cortex._known_q_sdrs.shape[0] > 0
-        alpha_ratio = sum(1 for ch in msg if ch.isalpha()) / float(max(1, len(msg)))
-        low_q = f" {_strip_pl(msg.lower())} "
-        is_hard_gibberish = (alpha_ratio < 0.45 and len(msg) >= 6) or (
-            has_fam_bank
-            and q_fam < 0.22
-            and hippo_best_sim < 0.28
-            and not conv_pairs
-            and not auto_web_adapted
-            and not has_recent_chat
-        )
-        direct_personal_cues = (
-            "jak mam na imie", "ile mam lat", "gdzie mieszkam", "co o mnie wiesz",
-            "kim jestem", "jaki jest moj", "jaka jest moja", "jakie jest moje",
-        )
-        is_direct_personal_q = (
-            any(cue in low_q for cue in direct_personal_cues)
-            and q_fam < 0.65
-            and hippo_best_sim < 0.62
-        )
-        is_unknown_fact = (
-            is_factual_q
-            and has_fam_bank
-            and q_fam < 0.62
-            and hippo_best_sim < 0.60
-            and not conv_pairs
-            and not auto_web_adapted
-        )
-        looks_gibberish = is_hard_gibberish or is_unknown_fact or (
-            has_fam_bank and is_direct_personal_q and not conv_pairs
-        )
-        if looks_gibberish:
-            is_personal_q = is_direct_personal_q or any(
-                w in low_q for w in (" moj ", " moja ", " moje ", " mojego ", " mojej ", " moim ", " mnie ", " u mnie ")
-            )
-            ood_cue = "__nieznane_pytanie__"
-            if is_personal_q:
-                _, pers_fam, _ = self.language_cortex.perceive_for_chat("__pytanie_osobiste__")
-                if pers_fam >= 0.90:
-                    ood_cue = "__pytanie_osobiste__"
-            _, thought, stream_iter = self.language_cortex.think_and_stream(
-                user_message=ood_cue,
+        internal_thought = ""
+        raw_draft_text = ""
+        think_steps_used = int(getattr(bg_decision, "think_steps_used", 0))
+        if bg_decision.action == ACTION_SILENCE:
+            _, thought, raw_stream = self.language_cortex.think_and_stream(
+                user_message="__nieznane_pytanie__",
                 cortex=self.cortex,
                 engram_bank=None,
-                temperature=min(0.85, max(0.72, temp)),
+                temperature=min(0.85, max(0.65, temp)),
                 max_new_bytes=self.cfg.broca_max_new_bytes,
                 noise_std=0.01,
             )
-            ood_note = f"Nowy temat (q_fam={q_fam:.2f}, hippo={hippo_best_sim:.2f}) → 100% neuronowa odpowiedź Broki ({ood_cue})"
+            raw_draft_text = "".join(raw_stream).strip()
+            internal_thought, clean_ood_ans = parse_thought_and_answer(raw_draft_text)
+            final_ood = clean_ood_ans or raw_draft_text or "Nie wiem tego jeszcze — opowiesz mi o tym?"
+            stream_iter = iter([final_ood])
+            ood_note = (
+                f"Jądra Podstawy → SILENCE (D2 No-Go={bg_decision.d2_nogo:.2f} > D1 Go={bg_decision.d1_go:.2f}, "
+                f"CA1nov={eff_ca1_nov:.2f}, CA3conf={eff_ca3_conf:.2f}, THINK={think_steps_used})"
+            )
         else:
-            # System-2 batched parallel deliberation + Auditory Self-Hearing & Active Self-Correction
+            # System-2 batched parallel deliberation scaled by 5-HT THINK steps + Broca Z_ctx decoding
             rehearsal_bytes = min(768, self.cfg.broca_max_new_bytes)
-            eff_living_blend = 0.02 if q_fam >= 0.78 else 0.08
+            eff_living_blend = 0.02 if eff_ca3_conf >= 0.78 else 0.08
+            eff_cands = max(int(self.cfg.self_critique_candidates), min(4, 1 + think_steps_used))
             delib = self.language_cortex.deliberate_and_critique(
                 user_message=msg,
                 cortex=self.cortex,
@@ -4389,53 +4563,55 @@ class SleepingBrain:
                 creativity_level=self.creativity_level,
                 base_temperature=temp,
                 max_new_bytes=rehearsal_bytes,
-                num_candidates=self.cfg.self_critique_candidates,
+                num_candidates=eff_cands,
                 living_assoc_vec=living_assoc_vec,
                 living_blend=eff_living_blend,
                 neuromod=lb_neuromod,
                 living_telemetry=lb_tel,
                 working_memory_slots=wm_slots if (wm_slots is not None and q_fam < 0.85) else None,
-                context_user_message=ctx_text if (ctx_text and q_fam < 0.82) else None,
-                verbatim_prompt=verbatim_prompt,
+                context_user_message=ctx_text if (ctx_text and q_fam < 0.82 and bool(self.cfg.broca_use_verbatim_prompt)) else None,
+                verbatim_prompt=verbatim_prompt if bool(self.cfg.broca_use_verbatim_prompt) else None,
             )
             w_out = delib["w_out"]
             thought = delib["thought"]
             used_temp = float(delib["temperature"])
             critique_notes = list(delib["critique_notes"])
 
-            # Post-deliberation safeguard: reject off-topic / overconfident mashups when coherence is low
-            should_reject = False
-            align = float(delib.get("alignment", 0.0))
-            nll = float(delib.get("avg_nll", 5.0))
-            if has_fam_bank and q_fam < 0.72:
-                overconfident_offtopic = (
-                    (q_fam < 0.68 and align < 0.26 and nll < 0.45)
-                    or (q_fam < 0.62 and align < 0.22)
+            # Parse explicit internal reasoning `[MYŚL] ... [ODP] ...` coupled to BG THINK loop
+            raw_draft_text = str(delib["draft"] or "").strip()
+            internal_thought, clean_draft = parse_thought_and_answer(raw_draft_text)
+            draft = clean_draft if clean_draft else raw_draft_text
+            if internal_thought:
+                critique_notes.insert(
+                    0,
+                    f"💭 [MYŚL] (THINK={think_steps_used}, 5-HT={self.living_brain.neuromod.serotonin:.2f}): {internal_thought}",
                 )
-                if is_factual_q:
-                    should_reject = (nll > 1.55) or (delib["score"] < 0.48) or overconfident_offtopic
-                else:
-                    should_reject = (
-                        (nll > 2.20)
-                        or (delib["quality"] < 0.50)
-                        or (delib["score"] < 0.35)
-                        or overconfident_offtopic
+
+            # Auditory Feedback Loop (Broca -> Cortex_L1): cortex hears its own utterance in flight!
+            auditory_rejected = False
+            if draft and bool(getattr(self.cfg, "auditory_feedback_enabled", True)):
+                aud_w = self.language_cortex.perceive_one(draft)
+                aud_rep = self.cortical_engine.audit_speech(aud_w.columns[0], draft)
+                if aud_rep["needs_correction"]:
+                    critique_notes.append(
+                        f"Pętla słuchowa Broca→L1: skok błędu (PE={aud_rep['auditory_pe']:.2f}, rep={aud_rep['repetition_ratio']:.2f}) → NE+D2 korekta"
                     )
-            if should_reject:
-                _, thought, stream_iter = self.language_cortex.think_and_stream(
+                    if aud_rep["repetition_ratio"] > 0.55 and eff_ca1_nov > 0.50:
+                        auditory_rejected = True
+
+            if auditory_rejected:
+                _, thought, raw_stream = self.language_cortex.think_and_stream(
                     user_message="__nieznane_pytanie__",
                     cortex=self.cortex,
                     engram_bank=None,
                     temperature=min(temp, 0.55),
                     max_new_bytes=self.cfg.broca_max_new_bytes,
                 )
-                ood_note = (
-                    f"Samokrytyka odrzuciła niespójny szkic "
-                    f"(align={align:.2f}, NLL={nll:.2f}) → stan niepewności"
-                )
+                rej_txt = "".join(raw_stream).strip()
+                _, clean_rej = parse_thought_and_answer(rej_txt)
+                stream_iter = iter([clean_rej or rej_txt or "Nie wiem tego jeszcze."])
+                ood_note = "Pętla słuchowa Broca→L1 wykryła pętlę powtórzeń → D2 No-Go / stan niepewności"
             else:
-                # Stream the exact self-heard & self-corrected reply (zero wasted 4th unverified pass!)
-                draft = delib["draft"]
                 if draft:
                     if for_stream:
                         def _chunked_verified(txt: str) -> Iterator[str]:
@@ -4446,7 +4622,11 @@ class SleepingBrain:
                         stream_iter = iter([draft])
                 else:
                     ctx_cols = thought.context_columns if thought.context_columns is not None else thought.columns_star
-                    vp_fallback = verbatim_prompt if self.language_cortex.broca_module.supports_verbatim_prompt else None
+                    vp_fallback = (
+                        verbatim_prompt
+                        if (bool(self.cfg.broca_use_verbatim_prompt) and self.language_cortex.broca_module.supports_verbatim_prompt)
+                        else None
+                    )
                     stream_iter = self.language_cortex.broca_module.generate_stream(
                         memory_columns=ctx_cols,
                         max_new_bytes=self.cfg.broca_max_new_bytes,
@@ -4457,6 +4637,7 @@ class SleepingBrain:
                         prompt_text=vp_fallback,
                     )
 
+        self.cortical_engine.accept_thought(thought)
         with self.lock:
             recalled = self.hippocampus.recall_all_banks(
                 query_sdr=thought.z_star[0],
@@ -4481,6 +4662,14 @@ class SleepingBrain:
                     strength=2.5 if is_pinned_stmt else 1.2,
                     sparsity_pct=w_out.sparsity_pct,
                     pinned=is_pinned_stmt,
+                )
+                self.hippocampus.circuit.encode_one_shot(
+                    ec_key=w_out.sdr[0],
+                    payload=thought.z_star[0],
+                    ach=self.living_brain.neuromod.acetylcholine,
+                    da=self.living_brain.neuromod.dopamine,
+                    pinned=is_pinned_stmt,
+                    episode_id=engram_info["id"],
                 )
                 learned_engrams.append(
                     {
@@ -4530,6 +4719,9 @@ class SleepingBrain:
             "living_da": float(lb_neuromod.dopamine) if lb_neuromod is not None else 0.0,
             "is_ood": bool(ood_note),
             "already_adapted_online": bool(conv_pairs) or auto_web_adapted,
+            "internal_thought": internal_thought,
+            "raw_draft": raw_draft_text,
+            "think_steps_used": think_steps_used,
         }
         return prep, stream_iter
 
@@ -4771,14 +4963,24 @@ class SleepingBrain:
                     "recalled_hippocampus": prep["hippo_refs"],
                     "recalled_rem": prep["rem_refs"],
                     "thinking": thinking_list,
+                    "thought_trace": str(prep.get("internal_thought", "")),
+                    "think_steps_used": int(prep.get("think_steps_used", 0)),
                     "sdr_sparsity_pct": prep["sdr_sparsity_pct"],
                     "hopfield_energy": prep["hopfield_energy"],
                 },
             )
             self.energy = self.cfg.max_energy
             self.state_mode = "AWAKE"
+            now_ts = time.monotonic()
             pending_count = len(self.hippocampus.short_term)
-            should_auto_sleep = self.auto_sleep and pending_count >= self.cfg.auto_sleep_pending_threshold
+            bio_pressure_ready = (
+                float(self.living_brain.sleep_pressure) >= 0.95
+                and (now_ts - float(self._last_auto_sleep_ts)) >= 120.0
+            )
+            should_auto_sleep = self.auto_sleep and (
+                pending_count >= self.cfg.auto_sleep_pending_threshold
+                or bio_pressure_ready
+            )
 
         slept = False
         sleep_report_dict = None
@@ -4791,6 +4993,9 @@ class SleepingBrain:
 
         return {
             "reply": reply,
+            "thought_trace": str(prep.get("internal_thought", "")),
+            "raw_reply": str(prep.get("raw_draft") or reply),
+            "think_steps_used": int(prep.get("think_steps_used", 0)),
             "slept": slept,
             "sleep_report": sleep_report_dict,
             "learned_memories": prep["learned_memories"],
@@ -4904,6 +5109,8 @@ class SleepingBrain:
                     },
                     "concept_hints": [],
                     "thinking": prep["thinking"],
+                    "thought_trace": str(prep.get("internal_thought", "")),
+                    "think_steps_used": int(prep.get("think_steps_used", 0)),
                     "sdr_sparsity_pct": prep["sdr_sparsity_pct"],
                     "hopfield_energy": prep["hopfield_energy"],
                 }
@@ -5016,7 +5223,7 @@ class SleepingBrain:
                             eps=1e-6,
                         )
                         m2_sdrs, _, _ = k_wta(
-                            (s_flat.to(dtype=self.cortex.W_in.dtype) @ self.cortex.W_in.T).float(),
+                            self.cortex.W_in.matmul_right_t(s_flat),
                             k=self.cfg.sdr_k,
                             normalize=True,
                         )
@@ -5024,6 +5231,24 @@ class SleepingBrain:
                         m2_to_cortex = int(m2_vecs.shape[0])
             except Exception:
                 pass
+
+            # REM Phase physiology (high ACh, low NE & 5-HT, motor atonia blocking SPEAK)
+            with self.living_brain.lock:
+                self.living_brain.neuromod.update(
+                    free_energy=self.living_brain.surprise_ema,
+                    sleep_phase="REM",
+                )
+                self.living_brain.basal_ganglia.decide(
+                    pfc_state=self.living_brain.state_l3,
+                    free_energy=self.living_brain.surprise_ema,
+                    ca1_novelty=0.5,
+                    ca3_confidence=0.5,
+                    da=self.living_brain.neuromod.dopamine,
+                    serotonin_5ht=self.living_brain.neuromod.serotonin,
+                    ach=self.living_brain.neuromod.acetylcholine,
+                    ne=self.living_brain.neuromod.noradrenaline,
+                    motor_atonia=True,
+                )
 
             # REM Phase 2-hop Concept Graph synthesis: connect today's consolidated facts with earlier knowledge
             rem_2hop_steps = max(0, int(getattr(self.cfg, "rem_2hop_steps", 5)))
@@ -5067,6 +5292,8 @@ class SleepingBrain:
 
             # Offline M2 -> M1 Replay + SHY Homeostasis + Fatigue Reset in Living Brain
             lb_sleep = self.living_brain.sleep_consolidate_replay(replay_steps=16)
+            self.living_brain.sleep_pressure = min(0.08, max(0.0, float(self.living_brain.sleep_pressure)))
+            self._last_auto_sleep_ts = time.monotonic()
             if hippo_to_m2 > 0 or m2_to_cortex > 0 or rem_2hop_accepted > 0:
                 with self.lock:
                     self._log(
@@ -5083,7 +5310,8 @@ class SleepingBrain:
                 self.state_mode = "AWAKE"
                 self.working_chat = self.working_chat[-32:]
                 self._working_sdr_ring = self._working_sdr_ring[-16:]
-                report.pruned_synapses += int(lb_sleep.get("pruned_synapses", 0))
+                report.pruned_synapses = max(0, int(report.pruned_synapses) + max(0, int(lb_sleep.get("pruned_synapses", 0))))
+                report.rewired_synapses = max(0, int(report.rewired_synapses) + max(0, int(lb_sleep.get("rewired_synapses", 0))))
 
                 self.sleep_history.append(report.to_dict())
                 if len(self.sleep_history) > 40:
@@ -5105,6 +5333,14 @@ class SleepingBrain:
             self.save_state()
             return report
         finally:
+            self.language_cortex.broca_module.zero_grad(set_to_none=True)
+            self.language_cortex.wernicke_module.zero_grad(set_to_none=True)
+            with self.lock:
+                if self.state_mode in ("NREM_LIGHT", "NREM_DEEP", "REM_DREAMING"):
+                    self.state_mode = "STUDYING" if _from_nested else "AWAKE"
+                elif _from_nested and self.state_mode == "AWAKE":
+                    self.state_mode = "STUDYING"
+            gc.collect()
             if self.device.type == "cuda":
                 torch.cuda.empty_cache()
             trim_process_ram()
@@ -5212,10 +5448,9 @@ class SleepingBrain:
             if write_weights:
                 ckpt_payload = {
                     "version": CHECKPOINT_VERSION,
-                    "cortex": self.cortex.export_state(),
+                    **self.cortical_engine.export_state(),
                     "language_cortex": self.language_cortex.export_state(include_peer_banks=False),
                     "hippocampus_engrams": self.hippocampus.export_sparse_tensors(),
-                    "living_brain": self.living_brain.export_state(),
                     "working_memory_slots": self._wm_slot_buf[: self._wm_slot_count].detach().cpu().to(torch.bfloat16),
                 }
                 torch.save(ckpt_payload, tmp_ckpt)
@@ -5246,8 +5481,17 @@ class SleepingBrain:
                 "working_chat": self.working_chat[-self.cfg.working_chat_buffer :],
                 "sleep_history": self.sleep_history,
                 "dmn_thoughts": self.dmn_thoughts[-80:],
+                "brain_age_stage": str(getattr(self.cfg, "brain_age_stage", "5y")),
+                "stage_gates": dict(self.stage_gates),
             }
-            tmp_meta.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+            meta_txt = json.dumps(meta, ensure_ascii=False, indent=2)
+            with tmp_meta.open("w", encoding="utf-8") as fh:
+                fh.write(meta_txt)
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except Exception:
+                    pass
             os.replace(tmp_meta, meta_path)
             trim_process_ram()
             return ckpt_path
@@ -5279,8 +5523,20 @@ class SleepingBrain:
             return False
 
         try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            if meta.get("checkpoint_version") != CHECKPOINT_VERSION:
+            meta: dict[str, Any]
+            meta_corrupted = False
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if not isinstance(meta, dict):
+                    meta = {}
+                    meta_corrupted = True
+            except json.JSONDecodeError:
+                # Power-cut / abrupt shutdown can truncate brain_memory.json while brain_weights.pt is intact;
+                # recover the neural weights safely instead of discarding hours of GPU training!
+                meta = {}
+                meta_corrupted = True
+
+            if (not meta_corrupted) and meta.get("checkpoint_version") != CHECKPOINT_VERSION:
                 self._backup_legacy_files([ckpt_path, meta_path], "stara wersja tokenowa JSON")
                 return False
 
@@ -5291,8 +5547,13 @@ class SleepingBrain:
             if not isinstance(weights, dict) or weights.get("version") != CHECKPOINT_VERSION:
                 self._backup_legacy_files([ckpt_path, meta_path], "stara wersja tokenowa PT")
                 return False
+            if meta_corrupted:
+                self._log(
+                    "WARN",
+                    "Plik brain_memory.json był uszkodzony (np. nagłe wyłączenie) — odzyskano wagi neuronowe z brain_weights.pt!",
+                )
 
-            self.cortex.import_state(weights["cortex"])
+            self.cortical_engine.import_state(weights)
             self.language_cortex.import_state(weights["language_cortex"])
             if getattr(self.language_cortex._broca_raw, "use_peer", False) and peer_path.exists():
                 try:
@@ -5312,8 +5573,6 @@ class SleepingBrain:
                     f"pominięto stare={len(broca_rep['unexpected'])}.",
                 )
             self.hippocampus.import_state(weights["hippocampus_engrams"], meta.get("hippocampus_meta", {}))
-            if "living_brain" in weights:
-                self.living_brain.import_state(weights["living_brain"])
             self._wm_slot_buf.zero_()
             self._wm_slot_count = 0
             if "working_memory_slots" in weights and isinstance(weights["working_memory_slots"], torch.Tensor):
@@ -5326,6 +5585,7 @@ class SleepingBrain:
                     self._wm_slot_count = take
 
             del weights
+            gc.collect()
             if self.device.type == "cuda":
                 torch.cuda.empty_cache()
             trim_process_ram()
@@ -5343,6 +5603,11 @@ class SleepingBrain:
             self.working_chat = list(meta.get("working_chat", []))
             self.sleep_history = list(meta.get("sleep_history", []))
             self.dmn_thoughts = list(meta.get("dmn_thoughts", []))[-80:]
+            if "brain_age_stage" in meta:
+                self.cfg.brain_age_stage = str(meta["brain_age_stage"])
+                self.living_brain.neuromod.set_age_stage(self.cfg.brain_age_stage)
+            if isinstance(meta.get("stage_gates"), dict):
+                self.stage_gates = dict(meta["stage_gates"])
 
             self._log(
                 "INIT",
@@ -5350,6 +5615,10 @@ class SleepingBrain:
                 f"{len(self.hippocampus.semantic)} engramów trwałych).",
             )
             return True
+        except torch.OutOfMemoryError:
+            if self.device.type == "cuda":
+                torch.cuda.empty_cache()
+            raise
         except Exception as exc:
             self._backup_legacy_files([ckpt_path, meta_path], f"niezgodny format: {exc}")
             return False
@@ -5362,7 +5631,7 @@ class SleepingBrain:
                 if p.exists():
                     p.unlink()
             self.language_cortex.reset_models()
-            self.living_brain.reset()
+            self.cortical_engine.reset()
             if self.broca_llm is not None:
                 self.broca_llm.reset_adapter()
             self.hippocampus = Hippocampus(
@@ -5374,8 +5643,6 @@ class SleepingBrain:
                 device=self.device,
                 bio_synapse_dtype=self.cfg.bio_synapse_dtype,
             )
-            self.cortex = BiologicalAssociativeCortex(self.cfg, self.device)
-            self.concept_cortex = self.cortex
             self.sleep_engine = SleepEngine(
                 cfg=self.cfg,
                 cortex=self.cortex,
@@ -5401,8 +5668,7 @@ class SleepingBrain:
             self._seed_initial_knowledge()
 
     def build_graph_payload(self, max_edges: int = 85) -> dict[str, Any]:
-        return self.cortex.compute_2d_projection(
-            max_nodes=52,
+        return self.cortical_engine.graph(
             max_edges=max_edges,
             engram_bank=self.hippocampus.semantic.engrams if len(self.hippocampus.semantic) > 0 else None,
         )
@@ -5414,6 +5680,717 @@ class SleepingBrain:
             sem_bonus = min(15.0, len(self.hippocampus.semantic) * 0.1)
             return round(min(100.0, base + rem_bonus + sem_bonus), 1)
 
+    def run_developmental_stage(
+        self,
+        stage: str,
+        *,
+        max_steps: int = 80,
+        train_broca: bool = True,
+        broca_epochs: int = 1,
+    ) -> dict[str, Any]:
+        """
+        Execute one developmental maturation stage ('2y' | '5y' | '8y' | '12y') wired directly
+        to UnifiedCorticalEngine (zero backprop), HippocampusCircuit, LanguageCortex (Broca),
+        and `self.stage_gates`.
+        """
+        if self._dev_trainer is None:
+            self._dev_trainer = DevelopmentalTrainer(
+                cortical_engine=self.cortical_engine,
+                hippocampus_circuit=self.hippocampus.circuit,
+                data_dir=self.base_dir / "data" / "corpora" / "processed",
+            )
+        trainer = self._dev_trainer
+
+        def _broca_train_fn(texts: list[str], spec: AgeStageSpec, ewc: EWCAnchor) -> float | None:
+            if (not train_broca) or (not self.language_cortex.ready):
+                return None
+            stats = self.language_cortex.train_denoising_sleep(
+                texts=list(texts),
+                epochs=max(1, int(broca_epochs)),
+                cortex=self.cortex,
+                ewc_anchor=ewc,
+            )
+            if stats.get("trained"):
+                ewc.consolidate(self.language_cortex.broca_module)
+                return float(stats["loss_end"])
+            if int(self.language_cortex.broca_module.trained_steps) > 0:
+                return float(self.language_cortex.broca_module.last_loss)
+            return None
+
+        try:
+            train_res = trainer.train_stage(
+                stage,
+                max_steps=max_steps,
+                broca_train_fn=_broca_train_fn if train_broca else None,
+            )
+            gate_fn = {
+                "2y": trainer.test_age_2,
+                "5y": trainer.test_age_5,
+                "8y": trainer.test_age_8,
+                "12y": trainer.test_age_12,
+            }[stage]
+            gate_res = gate_fn()
+            # Evaluation ticks (especially 12y regression gates) should not pin wake sleep_pressure to 100%
+            self.living_brain.sleep_pressure = min(float(self.living_brain.sleep_pressure), 0.25)
+            with self.lock:
+                self.cfg.brain_age_stage = stage
+                self.stage_gates[stage] = gate_res.to_dict()
+            self._log(
+                "TRAIN",
+                f"Etap rozwojowy {stage}: core_passed={gate_res.core_passed}, "
+                f"passed={gate_res.passed}, broca={gate_res.broca_status}, score={gate_res.score:.1f}",
+            )
+            return {
+                "stage": stage,
+                "train": train_res,
+                "gate": gate_res.to_dict(),
+            }
+        finally:
+            self.language_cortex.broca_module.zero_grad(set_to_none=True)
+            self.language_cortex.wernicke_module.zero_grad(set_to_none=True)
+            gc.collect()
+            if self.device.type == "cuda":
+                torch.cuda.empty_cache()
+
+    def _ensure_dev_trainer(self) -> DevelopmentalTrainer:
+        if self._dev_trainer is None:
+            self._dev_trainer = DevelopmentalTrainer(
+                cortical_engine=self.cortical_engine,
+                hippocampus_circuit=self.hippocampus.circuit,
+                data_dir=self.base_dir / "data" / "corpora" / "processed",
+            )
+        return self._dev_trainer
+
+    def run_eval_30(self) -> dict[str, Any]:
+        """Run the strictly held-out 30-task quality evaluation suite and cache results for UI."""
+        res = evaluate_30_tasks(self)
+        with self.lock:
+            self.last_eval_30 = res
+        self._log(
+            "EVAL",
+            f"Test 30 zadań: {res['total_passed']}/30 ({res['score_pct']}%) · "
+            f"Dialog={res['by_group']['dialogue']['passed']}/8 · "
+            f"Myślenie={res['by_group']['reasoning']['passed']}/8 · "
+            f"Zadania={res['by_group']['tasks']['passed']}/8 · "
+            f"OOD={res['by_group']['ood']['passed']}/6",
+        )
+        return res
+
+    def run_unified_training(
+        self,
+        mode: str = "full",
+        *,
+        phases: list[str] | None = None,
+        preset: str = "standard",
+        parquet_steps: int | None = None,
+        dialogue_epochs: int | None = None,
+        use_bielik: bool | None = None,
+        phase1_target_loss: float | None = None,
+        dialogue_target_loss: float | None = None,
+        run_sleep_after_phase: bool = True,
+        run_eval_after: bool = False,
+        micro_batch_size: int | None = None,
+        max_phase_pairs: int | None = None,
+        _op_acquired: bool = False,
+    ) -> dict[str, Any]:
+        """
+        Unified 4-Phase Developmental Training Engine (merges DevelopmentalTrainer + Auto-Trening):
+          Phase 1 (2y · Język)   : Real Parquet + JSONL UTF-8 stream (60% denoising + 40% continuation,
+                                   Sequence Packing <= 576B, default max_steps=4000 or loss <= 1.15)
+                                   + zero-backprop LivingBrain Predictive Coding -> EWC anchor + NREM/REM.
+          Phase 2 (5y · Pamięć)  : Freeze Wernicke (0 drift for Hippo SDRs) + full curriculum & fact_sources
+                                   CA3 ingestion + recalled_columns training + PolQA + 'nie wiem' (loss <= 0.65).
+          Phase 3 (8y · Myślenie): Bielik [MYŚL] -> [ODP] + full dialogue_pack + 3-6 turn PFC multi-turn
+                                   dialogues + auditory feedback loop + EWC + 22% Parquet replay (loss <= 0.65).
+          Phase 4 (12y · Zadania): Bielik 6-category Task Execution + one-shot user rules + full cross-phase
+                                   anti-forgetting replay + EWC + NREM/REM 2-hop consolidation (loss <= 0.65).
+        """
+        if not _op_acquired:
+            self._acquire_op("study")
+
+        preset_key = str(preset or "standard").strip().lower()
+        p_cfg = UNIFIED_TRAINING_PRESETS.get(preset_key, UNIFIED_TRAINING_PRESETS["standard"])
+        eff_parquet_steps = max(4, min(50000, int(parquet_steps if parquet_steps is not None else p_cfg["parquet_steps"])))
+        eff_dialogue_epochs = max(1, min(300, int(dialogue_epochs if dialogue_epochs is not None else p_cfg["dialogue_epochs"])))
+        eff_use_bielik = bool(use_bielik if use_bielik is not None else p_cfg["use_bielik"])
+        eff_p1_loss = float(phase1_target_loss if phase1_target_loss is not None else p_cfg["phase1_target_loss"])
+        eff_p24_loss = float(dialogue_target_loss if dialogue_target_loss is not None else p_cfg["dialogue_target_loss"])
+        bielik_reas_n = int(p_cfg.get("bielik_reasoning_samples", 96))
+        bielik_task_n = int(p_cfg.get("bielik_task_samples", 72))
+
+        def _dedupe_pairs(raw_pairs: list[tuple[str, str]]) -> list[tuple[str, str]]:
+            out: list[tuple[str, str]] = []
+            seen: set[tuple[str, str]] = set()
+            for q, a in raw_pairs:
+                qs = str(q or "").strip()
+                ans = str(a or "").strip()
+                if len(qs) < 2 or len(ans) < 2:
+                    continue
+                k = (qs.lower(), ans.lower())
+                if k not in seen:
+                    seen.add(k)
+                    out.append((qs, ans))
+            return out
+
+        t0 = time.perf_counter()
+        trainer = self._ensure_dev_trainer()
+        if phases is not None and len(phases) > 0:
+            raw_list = [str(p).strip().lower() for p in phases]
+        elif str(mode or "full").strip().lower() in ("full", "all", "pelny", "pełny"):
+            raw_list = ["2y", "5y", "8y", "12y"]
+        else:
+            raw_list = [str(mode).strip().lower()]
+
+        target_stages: list[str] = []
+        for item in raw_list:
+            st = PHASE_TO_STAGE.get(item)
+            if st and st not in target_stages:
+                target_stages.append(st)
+        if not target_stages:
+            target_stages = ["2y", "5y", "8y", "12y"]
+
+        phase_meta = [
+            {"phase": STAGE_TO_PHASE_NUM[s], "stage": s, "name": DEVELOPMENTAL_STAGES[s].label, "status": "pending", "loss": None, "summary": ""}
+            for s in target_stages
+        ]
+        probe_prompts = {
+            "2y": "Cześć, opowiedz coś prostego po polsku.",
+            "5y": "Czym jest fotosynteza u roślin?",
+            "8y": "Marek podarował Zosi książkę o astronomii. Kto otrzymał prezent?",
+            "12y": "Wymień 3 punkty, jak oszczędzać baterię w telefonie.",
+        }
+
+        with self.lock:
+            self._study_stop_event.clear()
+            self.state_mode = "STUDYING"
+            self.unified_training_state = {
+                "active": True,
+                "mode": str(mode),
+                "preset": preset_key,
+                "current_phase": phase_meta[0]["phase"],
+                "current_stage": target_stages[0],
+                "overall_pct": 0.0,
+                "elapsed_sec": 0.0,
+                "status_text": f"Start ({p_cfg['label']} · {len(target_stages)} faz)...",
+                "phases": phase_meta,
+                "live_probes": [],
+            }
+            self.study_state = {
+                "active": True,
+                "topic": f"Zunifikowany Program Uczenia ({p_cfg['label']})",
+                "round": 0,
+                "max_rounds": len(target_stages),
+                "mastery": 0.0,
+                "pages_read": 0,
+                "facts_learned": 0,
+                "current_action": f"Start ({len(target_stages)} faz)...",
+                "sources": [],
+                "summary": "",
+            }
+
+        results_by_stage: dict[str, Any] = {}
+        self.living_brain.set_paused(True)
+        try:
+            # Build diverse Parquet+JSONL anti-forgetting replay pool for Phases 2-4
+            replay_parquet_pairs: list[tuple[str, str]] = []
+            try:
+                for p_pair in iter_stage1_polish_stream(self.base_dir, max_pairs=400):
+                    replay_parquet_pairs.append(p_pair)
+            except Exception:
+                pass
+
+            def _cap_pairs(pairs_in: list[tuple[str, str]]) -> list[tuple[str, str]]:
+                if max_phase_pairs is not None and max_phase_pairs > 0 and len(pairs_in) > max_phase_pairs:
+                    return pairs_in[:max_phase_pairs]
+                return pairs_in
+            # Load full dialogue_pack once (natural Polish conversation + dialogue_pack)
+            adv_dialogues: list[tuple[str, str]] = []
+            try:
+                from .dialogue_pack import ADVANCED_POLISH_DIALOGUES
+                adv_dialogues = list(ADVANCED_POLISH_DIALOGUES)
+            except Exception:
+                pass
+
+            for idx, stage in enumerate(target_stages):
+                if self._study_stop_event.is_set():
+                    with self.lock:
+                        for pm in self.unified_training_state["phases"][idx:]:
+                            pm["status"] = "stopped"
+                    break
+
+                spec = trainer.apply_stage_physiology(stage)
+                p_num = STAGE_TO_PHASE_NUM[stage]
+                n_phases = float(max(1, len(target_stages)))
+                with self.lock:
+                    self.unified_training_state["current_phase"] = p_num
+                    self.unified_training_state["current_stage"] = stage
+                    self.unified_training_state["phases"][idx]["status"] = "running"
+                    self.unified_training_state["status_text"] = f"Trwa: {spec.label}..."
+                    self.unified_training_state["overall_pct"] = round(100.0 * idx / n_phases, 1)
+                    self.study_state["round"] = idx + 1
+                    self.study_state["current_action"] = spec.label
+
+                def _on_phase_progress(info: dict[str, Any], _idx: int = idx, _p_num: int = p_num, _label: str = spec.label) -> None:
+                    cur_s = int(info.get("step", info.get("epoch", 0)))
+                    tot_s = max(1, int(info.get("max_steps", info.get("total_epochs", 1))))
+                    loss_now = float(info.get("loss_now", 0.0))
+                    sub_pct = min(0.99, float(cur_s) / float(tot_s))
+                    overall = round(100.0 * (_idx + sub_pct) / n_phases, 1)
+                    unit = "krok" if "step" in info else "epoka"
+                    msg = f"Faza {_p_num}: {unit} {cur_s}/{tot_s} · loss {loss_now:.3f}"
+                    with self.lock:
+                        self.unified_training_state["overall_pct"] = overall
+                        self.unified_training_state["elapsed_sec"] = round(time.perf_counter() - t0, 1)
+                        self.unified_training_state["status_text"] = f"{_label} · {msg}"
+                        self.unified_training_state["phases"][_idx]["summary"] = msg
+                        self.study_state["mastery"] = overall
+                        self.study_state["current_action"] = msg
+
+                # Step A: Zero-backprop cortical & hippocampal maturation (@torch.no_grad())
+                core_res = trainer.train_stage(
+                    stage,
+                    max_steps=min(96, max(24, eff_parquet_steps // 20)),
+                    run_sleep_every=0,
+                    broca_train_fn=None,
+                )
+
+                # Step B: Phase-specific isolated speech apparatus training (Wernicke + Broca, bio Z_ctx only!)
+                broca_res: dict[str, Any] = {}
+                if stage == "2y":
+                    # Phase 1: Real Parquet + JSONL UTF-8 stream (Sequence Packing <= 576B, default max_steps=4000 or loss <= 1.15)
+                    broca_res = self.language_cortex.train_parquet_polish_stream(
+                        pair_iterable_factory=lambda: iter_stage1_polish_stream(self.base_dir, max_pairs=None),
+                        max_steps=eff_parquet_steps,
+                        batch_size=self.cfg.broca_batch_size,
+                        micro_batch_size=micro_batch_size or self.cfg.broca_micro_batch_size,
+                        grad_accum_steps=self.cfg.broca_grad_accum_steps,
+                        early_stop_loss=eff_p1_loss,
+                        stop_event=self._study_stop_event,
+                        progress_callback=_on_phase_progress,
+                        checkpoint_callback=(lambda: self.save_state_async(save_peer_bank=False)) if eff_parquet_steps >= 2000 else None,
+                        checkpoint_every=2000,
+                        freeze_wernicke=False,
+                        ewc_anchor=None,
+                    )
+                elif stage == "5y":
+                    # Phase 2: Freeze Wernicke (zero SDR drift!) + FULL curriculum/fact_sources CA3 ingestion + recalled_columns + PolQA + 'nie wiem'
+                    fact_texts = [
+                        str(it["text"]).strip() if isinstance(it, dict) else str(it).strip()
+                        for it in ELEMENTARY_FOUNDATION_PACK
+                        if (isinstance(it, dict) and it.get("text")) or isinstance(it, str)
+                    ] + [
+                        str(it).strip() for it in get_fact_engram_texts(self.state_dir, include_offline=True) if it
+                    ]
+                    if fact_texts:
+                        ingest_list = fact_texts[:max_phase_pairs] if (max_phase_pairs is not None and max_phase_pairs > 0) else fact_texts
+                        self._ingest_sensory_texts(ingest_list, category="fundament", importances=[4] * len(ingest_list))
+                    fact_pairs = list(build_fact_training_pairs(self.state_dir, include_offline=True))
+                    curriculum_dialogue_pairs = build_dialogue_qa_pairs(include_curriculum=True)
+                    concept_pairs = list(get_concept_synthesis_qa_pairs())
+                    polqa_pairs = load_corpus_qa_pairs(self.base_dir, max_pairs=800)
+                    phase2_pairs = _cap_pairs(_dedupe_pairs(
+                        fact_pairs + curriculum_dialogue_pairs + concept_pairs + polqa_pairs
+                    ) + list(BUILT_IN_IGNORANCE_PAIRS) * 2)
+                    n_rep = min(len(replay_parquet_pairs), max(16, int(round(len(phase2_pairs) * 0.22))))
+                    broca_res = self.language_cortex.train_dialogue_finetune(
+                        pairs=phase2_pairs,
+                        cortex=self.cortex,
+                        engram_bank=self.hippocampus.get_hopfield_bank(),
+                        hippo_circuit=self.hippocampus.circuit,
+                        epochs=eff_dialogue_epochs,
+                        early_stop_loss=eff_p24_loss,
+                        freeze_wernicke=True,
+                        train_recalled_columns=True,
+                        train_working_memory=True,
+                        parquet_replay_pairs=replay_parquet_pairs[:n_rep],
+                        use_verbatim_prompt=False,
+                        ewc_anchor=trainer.ewc,
+                        micro_batch_size=micro_batch_size or self.cfg.broca_micro_batch_size,
+                        progress_callback=_on_phase_progress,
+                        stop_event=self._study_stop_event,
+                    )
+                elif stage == "8y":
+                    # Phase 3: Bielik [MYŚL] -> [ODP] reasoning + full dialogue_pack + 3-6 turn multi-turn dialogues
+                    if eff_use_bielik:
+                        with self.lock:
+                            self.unified_training_state["status_text"] = f"Faza 3: Bielik (podproces) generuje {bielik_reas_n} przykładów [MYŚL]→[ODP]..."
+                            self.study_state["current_action"] = self.unified_training_state["status_text"]
+                        offloaded = self._offload_brain_to_cpu()
+                        try:
+                            run_bielik_reasoning_subprocess(
+                                state_dir=self.state_dir,
+                                model_id=self.cfg.teacher_model_id,
+                                num_samples=bielik_reas_n,
+                                stop_event=self._study_stop_event,
+                            )
+                        finally:
+                            if offloaded:
+                                self._restore_brain_to_device()
+                    reas_saved = [(r["q"], r["a"]) for r in load_reasoning_records(self.state_dir)]
+                    mt_pairs = load_multiturn_training_pairs(self.state_dir)
+                    t_dials = load_teacher_dialogues(self.state_dir)
+                    base_dials = list(BASE_HUMAN_DIALOGUES) + adv_dialogues
+                    phase3_pairs = _cap_pairs(_dedupe_pairs(
+                        list(BUILT_IN_THOUGHT_REASONING_PAIRS) + mt_pairs + reas_saved + t_dials + base_dials
+                    ))
+                    n_rep = min(len(replay_parquet_pairs), max(16, int(round(len(phase3_pairs) * 0.22))))
+                    broca_res = self.language_cortex.train_dialogue_finetune(
+                        pairs=phase3_pairs,
+                        cortex=self.cortex,
+                        engram_bank=self.hippocampus.get_hopfield_bank(),
+                        hippo_circuit=self.hippocampus.circuit,
+                        epochs=eff_dialogue_epochs,
+                        early_stop_loss=eff_p24_loss,
+                        freeze_wernicke=True,
+                        train_recalled_columns=True,
+                        train_working_memory=True,
+                        parquet_replay_pairs=replay_parquet_pairs[:n_rep],
+                        use_verbatim_prompt=False,
+                        ewc_anchor=trainer.ewc,
+                        micro_batch_size=micro_batch_size or self.cfg.broca_micro_batch_size,
+                        progress_callback=_on_phase_progress,
+                        stop_event=self._study_stop_event,
+                    )
+                else:
+                    # Phase 4 (12y): Full 6-category Task Execution + Bielik tasks + full cross-phase replay + EWC
+                    if eff_use_bielik:
+                        with self.lock:
+                            self.unified_training_state["status_text"] = f"Faza 4: Bielik (podproces) generuje {bielik_task_n} zadań wykonawczych..."
+                            self.study_state["current_action"] = self.unified_training_state["status_text"]
+                        offloaded = self._offload_brain_to_cpu()
+                        try:
+                            run_bielik_tasks_subprocess(
+                                state_dir=self.state_dir,
+                                model_id=self.cfg.teacher_model_id,
+                                num_samples=bielik_task_n,
+                                stop_event=self._study_stop_event,
+                            )
+                        finally:
+                            if offloaded:
+                                self._restore_brain_to_device()
+                    task_pairs = load_task_execution_pairs(self.state_dir)
+                    reas_saved = [(r["q"], r["a"]) for r in load_reasoning_records(self.state_dir)]
+                    mt_pairs = load_multiturn_training_pairs(self.state_dir)
+                    replay_prev = (
+                        list(BUILT_IN_THOUGHT_REASONING_PAIRS)
+                        + mt_pairs
+                        + reas_saved
+                        + list(BUILT_IN_IGNORANCE_PAIRS)
+                        + list(BASE_HUMAN_DIALOGUES)
+                        + adv_dialogues
+                    )
+                    phase4_pairs = _cap_pairs(_dedupe_pairs(task_pairs + replay_prev) + list(task_pairs))
+                    n_rep = min(len(replay_parquet_pairs), max(20, int(round(len(phase4_pairs) * 0.25))))
+                    broca_res = self.language_cortex.train_dialogue_finetune(
+                        pairs=phase4_pairs,
+                        cortex=self.cortex,
+                        engram_bank=self.hippocampus.get_hopfield_bank(),
+                        hippo_circuit=self.hippocampus.circuit,
+                        epochs=eff_dialogue_epochs,
+                        early_stop_loss=eff_p24_loss,
+                        freeze_wernicke=True,
+                        train_recalled_columns=True,
+                        train_working_memory=True,
+                        parquet_replay_pairs=replay_parquet_pairs[:n_rep],
+                        use_verbatim_prompt=False,
+                        ewc_anchor=trainer.ewc,
+                        micro_batch_size=micro_batch_size or self.cfg.broca_micro_batch_size,
+                        progress_callback=_on_phase_progress,
+                        stop_event=self._study_stop_event,
+                    )
+
+                # Consolidate EWC anchor after each phase to protect against catastrophic forgetting
+                if broca_res.get("trained"):
+                    trainer.ewc.consolidate(self.language_cortex.broca_module)
+                    trainer._measured_broca_loss[stage] = float(broca_res["loss_end"])
+
+                # Real NREM (SWR + SHY + rewiring) + REM 2-hop consolidation after each phase
+                sleep_rep_dict: dict[str, Any] | None = None
+                if run_sleep_after_phase and not self._study_stop_event.is_set():
+                    rep = self.sleep_now(visual_pacing=False, _from_nested=True)
+                    sleep_rep_dict = rep.to_dict()
+                else:
+                    self.save_state()
+
+                # Evaluate honest stage gate
+                gate_fn = {"2y": trainer.test_age_2, "5y": trainer.test_age_5, "8y": trainer.test_age_8, "12y": trainer.test_age_12}[stage]
+                gate_res = gate_fn()
+                self.living_brain.sleep_pressure = min(float(self.living_brain.sleep_pressure), 0.25)
+
+                # Live control probe ([MYŚL] + [ODP]) for GUI visibility (direct tensor thought without op deadlock)
+                p_prompt = probe_prompts.get(stage, "Cześć!")
+                probe_thought = ""
+                probe_reply = ""
+                try:
+                    prev_aw = self.auto_web
+                    self.auto_web = False
+                    try:
+                        p_prep, p_stream = self._prepare_tensor_thought(p_prompt, temperature=0.55)
+                        p_raw = "".join(p_stream).strip()
+                        probe_thought = str(p_prep.get("internal_thought", "")).strip()
+                        if not probe_thought:
+                            probe_thought, p_clean = parse_thought_and_answer(p_raw)
+                            probe_reply = p_clean or p_raw
+                        else:
+                            probe_reply = p_raw
+                    finally:
+                        self.auto_web = prev_aw
+                except Exception:
+                    pass
+
+                probe_entry = {
+                    "phase": p_num,
+                    "stage": stage,
+                    "prompt": p_prompt,
+                    "thought": probe_thought,
+                    "reply": probe_reply,
+                    "loss_end": broca_res.get("loss_end"),
+                    "ewc_penalty": broca_res.get("ewc_penalty", 0.0),
+                }
+                b_loss_end = broca_res.get("loss_end")
+                self._push_training_dialogue(
+                    mode=f"phase_{p_num}",
+                    tag=f"Faza {p_num} ({stage})" + (f" · loss {b_loss_end:.2f}" if isinstance(b_loss_end, (int, float)) else ""),
+                    prompt=p_prompt,
+                    brain_reply=(f"[MYŚL] {probe_thought} [ODP] {probe_reply}" if probe_thought else probe_reply),
+                    brain_role="Mózg",
+                )
+                sum_str = f"Loss {broca_res.get('loss_start', '—')}→{b_loss_end if b_loss_end is not None else '—'} · Gate {gate_res.score:.0f}%"
+                with self.lock:
+                    self.cfg.brain_age_stage = stage
+                    self.stage_gates[stage] = gate_res.to_dict()
+                    self.unified_training_state["phases"][idx]["status"] = "done"
+                    self.unified_training_state["phases"][idx]["loss"] = b_loss_end
+                    self.unified_training_state["phases"][idx]["summary"] = sum_str
+                    self.unified_training_state["live_probes"].append(probe_entry)
+                    self.unified_training_state["overall_pct"] = round(100.0 * (idx + 1) / float(len(target_stages)), 1)
+                    self.unified_training_state["elapsed_sec"] = round(time.perf_counter() - t0, 1)
+                    self.study_state["mastery"] = self.unified_training_state["overall_pct"]
+
+                results_by_stage[stage] = {
+                    "core": core_res,
+                    "broca": broca_res,
+                    "gate": gate_res.to_dict(),
+                    "sleep": sleep_rep_dict,
+                    "probe": probe_entry,
+                }
+
+            eval_res: dict[str, Any] | None = None
+            if run_eval_after and not self._study_stop_event.is_set():
+                with self.lock:
+                    self.unified_training_state["status_text"] = "Ewaluacja 30 rozłącznych zadań..."
+                eval_res = self.run_eval_30()
+
+            self.save_state()
+            return {
+                "ok": True,
+                "mode": mode,
+                "stages": results_by_stage,
+                "eval_30": eval_res,
+                "duration_s": round(time.perf_counter() - t0, 2),
+                "vram_breakdown": self.vram_breakdown(),
+            }
+        finally:
+            self.living_brain.set_paused(False)
+            self.language_cortex.broca_module.zero_grad(set_to_none=True)
+            self.language_cortex.wernicke_module.zero_grad(set_to_none=True)
+            gc.collect()
+            if self.device.type == "cuda":
+                torch.cuda.empty_cache()
+            with self.lock:
+                self.unified_training_state["active"] = False
+                self.unified_training_state["elapsed_sec"] = round(time.perf_counter() - t0, 1)
+                self.unified_training_state["status_text"] = "Zakończono" if not self._study_stop_event.is_set() else "Zatrzymano"
+                self.study_state["active"] = False
+                self.study_state["current_action"] = ""
+                if self.state_mode in ("STUDYING", "NREM_LIGHT", "NREM_DEEP", "REM_DREAMING"):
+                    self.state_mode = "AWAKE"
+            if not _op_acquired:
+                self._release_op("study")
+
+    def start_unified_training_async(self, config: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Launch the Unified 4-Phase Developmental Training Program asynchronously."""
+        cfg_in = config if isinstance(config, dict) else {}
+        mode = str(cfg_in.get("mode", "full")).strip().lower()
+        preset = str(cfg_in.get("preset", "standard")).strip().lower()
+        p_cfg = UNIFIED_TRAINING_PRESETS.get(preset, UNIFIED_TRAINING_PRESETS["standard"])
+        phases = cfg_in.get("phases") if isinstance(cfg_in.get("phases"), list) else None
+        parquet_steps = max(4, min(50000, int(cfg_in.get("parquet_steps", p_cfg["parquet_steps"]))))
+        dialogue_epochs = max(1, min(300, int(cfg_in.get("dialogue_epochs", p_cfg["dialogue_epochs"]))))
+        use_bielik = bool(cfg_in["use_bielik"]) if "use_bielik" in cfg_in else bool(p_cfg["use_bielik"])
+        p1_loss = float(cfg_in.get("phase1_target_loss", p_cfg["phase1_target_loss"]))
+        p24_loss = float(cfg_in.get("dialogue_target_loss", p_cfg["dialogue_target_loss"]))
+        run_sleep = bool(cfg_in.get("run_sleep_after_phase", True))
+        run_eval = bool(cfg_in.get("run_eval_after", False))
+        micro_bs = cfg_in.get("micro_batch_size")
+        micro_bs_int = int(micro_bs) if (micro_bs is not None and int(micro_bs) > 0) else None
+
+        self._acquire_op("study")
+
+        def _worker() -> None:
+            try:
+                self.run_unified_training(
+                    mode=mode,
+                    phases=phases,
+                    preset=preset,
+                    parquet_steps=parquet_steps,
+                    dialogue_epochs=dialogue_epochs,
+                    use_bielik=use_bielik,
+                    phase1_target_loss=p1_loss,
+                    dialogue_target_loss=p24_loss,
+                    run_sleep_after_phase=run_sleep,
+                    run_eval_after=run_eval,
+                    micro_batch_size=micro_bs_int,
+                    _op_acquired=True,
+                )
+            except Exception as exc:
+                with self.lock:
+                    self.unified_training_state["active"] = False
+                    self.unified_training_state["status_text"] = f"Błąd: {exc}"
+                    self.study_state["active"] = False
+                    self.study_state["current_action"] = f"Błąd programu: {exc}"
+                    if self.state_mode in ("STUDYING", "NREM_LIGHT", "NREM_DEEP", "REM_DREAMING"):
+                        self.state_mode = "AWAKE"
+                self._log("ERROR", f"Błąd run_unified_training({mode}): {exc}")
+            finally:
+                self._release_op("study")
+
+        try:
+            t = threading.Thread(
+                target=_worker,
+                daemon=True,
+                name="unified-training",
+            )
+            self._study_thread = t
+            t.start()
+        except Exception:
+            self._release_op("study")
+            raise
+        return {
+            "started": True,
+            "mode": mode,
+            "preset": preset,
+            "parquet_steps": parquet_steps,
+            "dialogue_epochs": dialogue_epochs,
+            "use_bielik": use_bielik,
+            "phase1_target_loss": p1_loss,
+            "dialogue_target_loss": p24_loss,
+        }
+
+    def start_developmental_stage_async(
+        self,
+        stage: str,
+        *,
+        max_steps: int = 80,
+        train_broca: bool = True,
+        broca_epochs: int = 1,
+    ) -> dict[str, Any]:
+        """Launch a developmental maturation stage asynchronously with live UI study progress."""
+        norm_stage = str(stage or "5y").strip().lower()
+        if norm_stage not in ("2y", "5y", "8y", "12y"):
+            return {"started": False, "error": f"Nieznany etap rozwojowy: {stage}"}
+        try:
+            self._acquire_op("study")
+        except RuntimeError as exc:
+            return {"started": False, "error": str(exc)}
+        with self.lock:
+            self._study_stop_event.clear()
+            self.state_mode = "STUDYING"
+            self.study_state = {
+                "active": True,
+                "topic": f"Rozwój wiekowy: {norm_stage}",
+                "round": 0,
+                "max_rounds": 2,
+                "mastery": 10.0,
+                "pages_read": 0,
+                "facts_learned": 0,
+                "current_action": f"Uruchamianie etapu {norm_stage} (rdzeń bio + Broca EWC)...",
+                "sources": [],
+                "summary": "",
+            }
+
+        def _worker() -> None:
+            self.living_brain.set_paused(True)
+            try:
+                with self.lock:
+                    self.study_state["round"] = 1
+                    self.study_state["current_action"] = f"Trening etapu {norm_stage} + ewaluacja bramki..."
+                    self.study_state["mastery"] = 45.0
+                res = self.run_developmental_stage(
+                    norm_stage,
+                    max_steps=max_steps,
+                    train_broca=train_broca,
+                    broca_epochs=broca_epochs,
+                )
+                gate = res.get("gate", {})
+                summary_msg = (
+                    f"Etap {norm_stage} zakończony (wynik {gate.get('score', 0):.1f}%, "
+                    f"rdzeń={'OK' if gate.get('core_passed') else 'NIE'}, "
+                    f"Broca={gate.get('broca_status', 'n/a')})"
+                )
+                with self.lock:
+                    self.study_state["round"] = 2
+                    self.study_state["mastery"] = round(float(gate.get("score", 100.0)), 1)
+                    self.study_state["current_action"] = summary_msg
+                    self.study_state["summary"] = summary_msg
+            except Exception as exc:
+                with self.lock:
+                    self.study_state["current_action"] = f"Błąd etapu {norm_stage}: {exc}"
+                    self.study_state["summary"] = f"Błąd: {exc}"
+                self._log("ERROR", f"Błąd run_developmental_stage({norm_stage}): {exc}")
+            finally:
+                self.living_brain.set_paused(False)
+                self.language_cortex.broca_module.zero_grad(set_to_none=True)
+                self.language_cortex.wernicke_module.zero_grad(set_to_none=True)
+                gc.collect()
+                if self.device.type == "cuda":
+                    torch.cuda.empty_cache()
+                with self.lock:
+                    self.study_state["active"] = False
+                    if self.state_mode in ("STUDYING", "NREM_LIGHT", "NREM_DEEP", "REM_DREAMING"):
+                        self.state_mode = "AWAKE"
+                self._release_op("study")
+
+        try:
+            t = threading.Thread(target=_worker, daemon=True, name=f"DevStage-{norm_stage}")
+            self._study_thread = t
+            t.start()
+        except Exception:
+            with self.lock:
+                self.study_state["active"] = False
+                if self.state_mode == "STUDYING":
+                    self.state_mode = "AWAKE"
+            self._release_op("study")
+            raise
+        return {"started": True, "stage": norm_stage}
+
+    def set_neuroscale_runtime(
+        self,
+        *,
+        use_error_gated_clock: bool | None = None,
+        use_int4_synapses: bool | None = None,
+        neuroscale_profile: str | None = None,
+    ) -> dict[str, Any]:
+        """Safely toggle NeuroScale-5080 runtime flags and validate/update active profile."""
+        out: dict[str, Any] = {}
+        if use_error_gated_clock is not None:
+            self.cfg.use_error_gated_clock = bool(use_error_gated_clock)
+            out["error_clock"] = self.living_brain.set_error_gated_clock(bool(use_error_gated_clock))
+        if use_int4_synapses is not None:
+            self.cfg.use_int4_synapses = bool(use_int4_synapses)
+            out["int4_synapses"] = self.living_brain.set_int4_synapses(bool(use_int4_synapses))
+        if neuroscale_profile is not None:
+            prof = resolve_scaling_profile(str(neuroscale_profile))
+            val = validate_profile_hardware(prof)
+            with self.lock:
+                self.cfg.neuroscale_profile = prof.name.replace("PROFILE_", "")
+                self.scaling_profile = prof
+                self.profile_validation = val
+            out["neuroscale_profile"] = prof.name
+            out["profile_validation"] = val
+        out["bio_telemetry"] = self._build_bio_telemetry()
+        return out
+
     def snapshot(self) -> dict[str, Any]:
         with self.lock:
             pending_info = len(self.hippocampus.short_term)
@@ -5424,7 +6401,10 @@ class SleepingBrain:
             w_params = self.language_cortex.wernicke_parameters()
             c_params = self.cortex.total_parameters()
             b_params = self.language_cortex.broca_parameters()
-            active_syn = self.cortex.active_synapses_count()
+            active_syn = (
+                self.living_brain.active_synapses_count()
+                if self.living_brain.use_adlif else self.cortex.active_synapses_count()
+            )
             llm = self.broca_llm
             if llm is not None:
                 short_llm = llm.model_id.split("/")[-1]
@@ -5452,6 +6432,7 @@ class SleepingBrain:
 
             return {
                 "state_mode": self.state_mode,
+                "active_op": self._active_op,
                 "energy": round(self.energy, 1),
                 "max_energy": self.cfg.max_energy,
                 "sleep_pressure": info_pressure,
@@ -5557,5 +6538,190 @@ class SleepingBrain:
                     "semantic_count": len(self.hippocampus.semantic),
                     "total_thoughts": len(self.dmn_thoughts),
                 },
+                "bio_telemetry": self._build_bio_telemetry(),
+                "unified_training": {
+                    **self.unified_training_state,
+                    "phases": [dict(p) for p in self.unified_training_state.get("phases", [])],
+                    "live_probes": list(self.unified_training_state.get("live_probes", []))[-8:],
+                },
+                "eval_30": self.last_eval_30,
                 "training_dialogue_feed": self.training_dialogue_feed[-80:],
             }
+
+    def vram_breakdown(self) -> dict[str, float]:
+        """
+        Return real per-component VRAM breakdown in MB (deduplicated by storage data_ptr):
+          wernicke_mb, broca_mb, cortex_living_mb, hippocampus_mb, other_mb,
+          allocated_mb, reserved_mb, cuda_overhead_mb (+ familiarity_mb, peak_allocated_mb, total_vram_mb).
+        """
+        if not torch.cuda.is_available() or self.device.type != "cuda":
+            return {
+                "wernicke_mb": 0.0,
+                "broca_mb": 0.0,
+                "cortex_living_mb": 0.0,
+                "hippocampus_mb": 0.0,
+                "familiarity_mb": 0.0,
+                "other_mb": 0.0,
+                "allocated_mb": 0.0,
+                "reserved_mb": 0.0,
+                "cuda_overhead_mb": 0.0,
+                "peak_allocated_mb": 0.0,
+                "total_vram_mb": 0.0,
+            }
+
+        def _module_cuda_bytes(mod: torch.nn.Module | None) -> int:
+            if mod is None:
+                return 0
+            seen: set[int] = set()
+            total = 0
+            for t in list(mod.parameters()) + list(mod.buffers()):
+                if t.is_cuda:
+                    try:
+                        st = t.untyped_storage()
+                        ptr = int(st.data_ptr())
+                        if ptr not in seen:
+                            seen.add(ptr)
+                            total += int(st.nbytes())
+                    except Exception:
+                        total += int(t.numel() * t.element_size())
+            return total
+
+        mb = 1024.0 * 1024.0
+        lc = self.language_cortex
+        wernicke_b = _module_cuda_bytes(lc.wernicke_module)
+        fam_b = int(lc._known_q_sdrs.nbytes()) if getattr(lc, "_known_q_sdrs", None) is not None else 0
+        broca_b = _module_cuda_bytes(lc.broca_module)
+        if getattr(lc.broca_module, "use_peer", False):
+            peer_st = lc.broca_module.get_peer_cache_stats() or {}
+            broca_b += int(float(peer_st.get("vram_cache_mb", 0.0)) * mb)
+
+        cortex_b = int(self.cortex.synapse_memory_bytes()) + _module_cuda_bytes(self.cortex)
+        if getattr(self.living_brain, "device", None) is not None and self.living_brain.device.type == "cuda":
+            cortex_b += int(self.living_brain.living_memory_bytes())
+        if hasattr(self, "_wm_slot_buf") and self._wm_slot_buf.is_cuda:
+            cortex_b += int(self._wm_slot_buf.numel() * self._wm_slot_buf.element_size())
+
+        hippo_b = int(self.hippocampus.memory_bytes())
+        alloc_mb = float(torch.cuda.memory_allocated(0)) / mb
+        res_mb = float(torch.cuda.memory_reserved(0)) / mb
+        peak_alloc_mb = float(torch.cuda.max_memory_allocated(0)) / mb
+        total_vram_mb = float(torch.cuda.get_device_properties(0).total_memory) / mb
+        overhead_mb = max(0.0, res_mb - alloc_mb)
+
+        wernicke_mb = round(wernicke_b / mb, 2)
+        broca_mb = round(broca_b / mb, 2)
+        cortex_living_mb = round(cortex_b / mb, 2)
+        hippocampus_mb = round(hippo_b / mb, 2)
+        allocated_mb = round(alloc_mb, 2)
+        other_mb = round(max(0.0, alloc_mb - (wernicke_b + broca_b + cortex_b + hippo_b) / mb), 2)
+
+        return {
+            "wernicke_mb": wernicke_mb,
+            "broca_mb": broca_mb,
+            "cortex_living_mb": cortex_living_mb,
+            "hippocampus_mb": hippocampus_mb,
+            "familiarity_mb": round(fam_b / mb, 2),
+            "other_mb": other_mb,
+            "allocated_mb": allocated_mb,
+            "reserved_mb": round(res_mb, 2),
+            "cuda_overhead_mb": round(overhead_mb, 2),
+            "peak_allocated_mb": round(peak_alloc_mb, 2),
+            "total_vram_mb": round(total_vram_mb, 1),
+        }
+
+    def _build_bio_telemetry(self) -> dict[str, Any]:
+        """Structured biological observability payload for UI & benchmark reporting (Section 8)."""
+        lb = self.living_brain
+        nm = lb.neuromod
+        bg = lb.basal_ganglia
+        peer_stats = self.language_cortex.broca_module.get_peer_cache_stats() or {}
+        ram_bank_mb = float(peer_stats.get("ram_bank_mb", 0.0))
+        pinned_gb = round(ram_bank_mb / 1024.0, 4)
+        hit_rate_pct = float(peer_stats.get("hit_rate_pct", 0.0))
+        wd = self.memory_watchdog.sample(pinned_gb=pinned_gb)
+
+        layers_tel: dict[str, Any] = {}
+        firing_rate: dict[str, float] = {}
+        sparsity_pct: dict[str, float] = {}
+        ei_balance: dict[str, float] = {}
+        alarms: dict[str, str] = {}
+        for lname in ("l1", "l2", "pfc"):
+            circ = lb._microcircuits.get(lname)
+            if circ is not None:
+                t = circ.telemetry()
+                layers_tel[lname] = t
+                firing_rate[lname] = t["firing_rate"]
+                sparsity_pct[lname] = t["sparsity_pct"]
+                ei_balance[lname] = t["ei_ratio"]
+                alarms[lname] = t["alarm"]
+            else:
+                firing_rate[lname] = 0.04
+                sparsity_pct[lname] = 4.0
+                ei_balance[lname] = 1.0
+                alarms[lname] = "OK"
+
+        dg_sparsity = float(self.hippocampus.circuit.dg.last_sparsity_pct)
+        firing_rate["dg"] = round(dg_sparsity / 100.0, 5)
+        sparsity_pct["dg"] = round(dg_sparsity, 4)
+        alarms["dg"] = "OK"
+
+        last_sleep = self.sleep_history[-1] if self.sleep_history else {}
+        return {
+            "brain_age_stage": str(getattr(self.cfg, "brain_age_stage", "5y")),
+            "neuroscale_profile": self.scaling_profile.name,
+            "profile_validation": dict(self.profile_validation),
+            "stage_gates": dict(self.stage_gates),
+            "firing_rate": firing_rate,
+            "sparsity_pct": sparsity_pct,
+            "alarms": alarms,
+            "ei_balance": ei_balance,
+            "layers": layers_tel,
+            "free_energy_ema": round(float(nm.free_energy_ema), 4),
+            "chemistry": {
+                "DA": round(float(nm.dopamine), 3),
+                "ACh": round(float(nm.acetylcholine), 3),
+                "NE": round(float(nm.noradrenaline), 3),
+                "5-HT": round(float(nm.serotonin), 3),
+                "ca1_novelty": round(float(self.hippocampus.circuit.last_novelty), 4),
+                "sleep_pressure": round(float(lb.sleep_pressure), 4),
+            },
+            "basal_ganglia": {
+                **bg.last_decision.to_dict(),
+                "decision_counts": dict(bg.decision_counts),
+                "total_updates": int(bg.total_updates),
+            },
+            "auditory_loop": dict(self.cortical_engine.last_auditory_report),
+            "hippocampus_circuit": {
+                "episodes": len(self.hippocampus.circuit),
+                "memory_mb": self.hippocampus.circuit.memory_mb(),
+                "dg_sparsity_pct": round(dg_sparsity, 4),
+                "ec_k": int(self.hippocampus.circuit.ec_k),
+                "format": "sparse_topk_v2",
+            },
+            "error_clock": {
+                "enabled": bool(lb.use_error_gated_clock),
+                "last_mode": str(lb.last_clock_mode),
+                "counts": dict(lb.error_clock.graph_counts),
+                "cuda_graphs": [k for k, v in lb._cortical_cuda_graphs.items() if v is not None],
+            },
+            "synapse_storage_mode": "SWBSR+NVFP4" if lb.use_int4_synapses else lb.bio_synapse_mode.upper(),
+            "use_int4_synapses": bool(lb.use_int4_synapses),
+            "broca_ffn_mode": str(getattr(self.language_cortex.broca_module, "ffn_mode", "moe")),
+            "training_throughput": dict(getattr(self.language_cortex, "last_train_throughput", {})),
+            "ms_per_tick": float(lb.last_step_ms),
+            "pager": {
+                "hit_rate": round(hit_rate_pct / 100.0, 4),
+                "hit_rate_pct": round(hit_rate_pct, 2),
+                "pinned_gb": pinned_gb,
+                "ram_bank_mb": round(ram_bank_mb, 2),
+                "cold_mmap_gb": 0.0,
+            },
+            "synapses_pruned_last_sleep": int(last_sleep.get("pruned_synapses", 0)),
+            "synapses_rewired_last_sleep": int(last_sleep.get("rewired_synapses", 0)),
+            "total_synapses_pruned": int(lb.total_synapses_pruned),
+            "total_synapses_rewired": int(lb.total_synapses_rewired),
+            "peak_vram_gb": wd["peak_vram_gb"],
+            "peak_ram_gb": wd["peak_ram_gb"],
+            "within_hard_limits": wd["within_hard_limits"],
+            "vram_breakdown": self.vram_breakdown(),
+        }

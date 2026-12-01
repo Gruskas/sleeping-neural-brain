@@ -54,6 +54,31 @@ def _quantize_int8_stochastic(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tens
     return q, scale_fp16
 
 
+def _quantize_int4_packed_stochastic(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Symmetric per-row INT4 nibble-packed quantization (0.5 B/param -> 2x capacity in 10.5 GB Pinned RAM)."""
+    w_f = w.detach().float()
+    rows, dim = w_f.shape
+    amax = w_f.abs().amax(dim=-1)
+    scale_fp16 = (amax / 7.0).clamp(min=1e-6).to(dtype=torch.float16)
+    scale_f = scale_fp16.float().unsqueeze(-1).clamp(min=1e-6)
+    scaled = (w_f / scale_f).clamp(-7.0, 7.0)
+    fl = torch.floor(scaled)
+    q = (fl + (torch.rand_like(scaled) < (scaled - fl)).float()).clamp(-7.0, 7.0).to(torch.int8)
+    # Offset by +8 into [1..15] unsigned 4-bit nibbles, pack 2 per uint8
+    u4 = (q.to(torch.int16) + 8).clamp(0, 15).to(torch.uint8)
+    if dim % 2 != 0:
+        u4 = F.pad(u4, (0, 1), value=8)
+    packed = (u4[:, 0::2] & 0x0F) | ((u4[:, 1::2] & 0x0F) << 4)
+    return packed.contiguous(), scale_fp16
+
+
+def _dequantize_int4_packed(packed: torch.Tensor, scale: torch.Tensor, dim: int) -> torch.Tensor:
+    lo = (packed & 0x0F).to(torch.int16) - 8
+    hi = ((packed >> 4) & 0x0F).to(torch.int16) - 8
+    unpacked = torch.stack([lo, hi], dim=-1).reshape(packed.shape[0], -1)[:, :dim]
+    return unpacked.float() * scale.float().unsqueeze(-1)
+
+
 class _CachedPEERFunction(torch.autograd.Function):
     """
     Custom autograd function over LRU-cached rank-1 micro-experts:
@@ -283,9 +308,11 @@ class PEERMicroExpertFFN(nn.Module):
         token_chunk: int = 512,
         pin_ram: bool = True,
         cache_dtype: torch.dtype | None = None,
+        bank_quant: str = "int8",
     ) -> None:
         super().__init__()
         self.dim = int(dim)
+        self.bank_quant = "int4" if str(bank_quant or "int8").strip().lower() == "int4" else "int8"
         self.grid_size = max(2, int(grid_size))
         self.num_experts = self.grid_size * self.grid_size
         self.num_heads = max(1, int(num_heads))
@@ -378,6 +405,19 @@ class PEERMicroExpertFFN(nn.Module):
 
     def _init_ram_bank(self) -> None:
         e_num, d = self.num_experts, self.dim
+        u_bound = math.sqrt(3.0 / float(self.dim))
+        v_bound = 0.5 * math.sqrt(3.0 / float(self.dim))
+        if self.bank_quant == "int4":
+            packed_cols = (d + 1) // 2
+            self.ram_u_q = self._alloc_cpu_pinned((e_num, packed_cols), torch.uint8)
+            self.ram_u_scale = self._alloc_cpu_pinned((e_num,), torch.float16)
+            self.ram_v_q = self._alloc_cpu_pinned((e_num, packed_cols), torch.uint8)
+            self.ram_v_scale = self._alloc_cpu_pinned((e_num,), torch.float16)
+            torch.randint(0, 256, (e_num, packed_cols), dtype=torch.uint8, out=self.ram_u_q)
+            torch.randint(0, 256, (e_num, packed_cols), dtype=torch.uint8, out=self.ram_v_q)
+            self.ram_u_scale.fill_(max(1e-5, u_bound / 7.0))
+            self.ram_v_scale.fill_(max(1e-5, v_bound / 7.0))
+            return
         self.ram_u_q = self._alloc_cpu_pinned((e_num, d), torch.int8)
         self.ram_u_scale = self._alloc_cpu_pinned((e_num,), torch.float16)
         self.ram_v_q = self._alloc_cpu_pinned((e_num, d), torch.int8)
@@ -386,8 +426,6 @@ class PEERMicroExpertFFN(nn.Module):
         # Direct in-place int8 initialization avoids transient float32 multi-GB RAM spikes at 1B-4B+ scale
         torch.randint(-127, 128, (e_num, d), dtype=torch.int8, out=self.ram_u_q)
         torch.randint(-127, 128, (e_num, d), dtype=torch.int8, out=self.ram_v_q)
-        u_bound = math.sqrt(3.0 / float(self.dim))
-        v_bound = 0.5 * math.sqrt(3.0 / float(self.dim))
         self.ram_u_scale.fill_(max(1e-5, u_bound / 127.0))
         self.ram_v_scale.fill_(max(1e-5, v_bound / 127.0))
 
@@ -455,8 +493,12 @@ class PEERMicroExpertFFN(nn.Module):
             return
         u_vals = self.cache_u.index_select(0, slots)
         v_vals = self.cache_v.index_select(0, slots)
-        u_q, u_s = _quantize_int8_stochastic(u_vals)
-        v_q, v_s = _quantize_int8_stochastic(v_vals)
+        if self.bank_quant == "int4":
+            u_q, u_s = _quantize_int4_packed_stochastic(u_vals)
+            v_q, v_s = _quantize_int4_packed_stochastic(v_vals)
+        else:
+            u_q, u_s = _quantize_int8_stochastic(u_vals)
+            v_q, v_s = _quantize_int8_stochastic(v_vals)
 
         exp_cpu = expert_ids.detach().to(device="cpu", dtype=torch.long)
         self.ram_u_q.index_copy_(0, exp_cpu, u_q.cpu())
@@ -465,8 +507,20 @@ class PEERMicroExpertFFN(nn.Module):
         self.ram_v_scale.index_copy_(0, exp_cpu, v_s.cpu())
 
     @torch.no_grad()
+    def prefetch_predicted_experts(self, predicted_expert_ids: torch.Tensor) -> int:
+        """Thalamic Predictive Pager hook: asynchronously pre-warm predicted expert IDs into the GPU LRU cache."""
+        if predicted_expert_ids.numel() == 0:
+            return 0
+        uniq = torch.unique(predicted_expert_ids.to(device=self.cache_u.device, dtype=torch.long).reshape(-1))
+        uniq = uniq[(uniq >= 0) & (uniq < self.num_experts)][: min(self.cache_slots // 4, 256)]
+        if uniq.numel() == 0:
+            return 0
+        self._ensure_experts_cached(uniq.unsqueeze(0), uniq_ids=uniq, count_stats=False)
+        return int(uniq.numel())
+
+    @torch.no_grad()
     def flush_dirty_to_ram(self) -> int:
-        if self._use_cuda_ext and HAS_CUDA_EXT and self.cache_u.is_cuda:
+        if self.bank_quant == "int8" and self._use_cuda_ext and HAS_CUDA_EXT and self.cache_u.is_cuda:
             stg_uq, stg_us, stg_vq, stg_vs = self._ensure_staging_buffers()
             n_flushed = int(
                 peer_flush_dirty_cpp(
@@ -549,7 +603,7 @@ class PEERMicroExpertFFN(nn.Module):
             )
 
         dev = self.cache_u.device
-        if self._use_cuda_ext and HAS_CUDA_EXT and dev.type == "cuda":
+        if self.bank_quant == "int8" and self._use_cuda_ext and HAS_CUDA_EXT and dev.type == "cuda":
             stg_uq, stg_us, stg_vq, stg_vs = self._ensure_staging_buffers()
             slot_ids, n_hits, n_miss, new_step = peer_cache_ensure_cpp(
                 expert_ids,
@@ -623,8 +677,12 @@ class PEERMicroExpertFFN(nn.Module):
             v_q_dev = v_q_cpu.to(device=dev, non_blocking=non_blocking)
             v_s_dev = v_s_cpu.to(device=dev, non_blocking=non_blocking)
 
-            u_deq = (u_q_dev.float() * u_s_dev.float().unsqueeze(-1)).to(dtype=self.cache_dtype)
-            v_deq = (v_q_dev.float() * v_s_dev.float().unsqueeze(-1)).to(dtype=self.cache_dtype)
+            if self.bank_quant == "int4":
+                u_deq = _dequantize_int4_packed(u_q_dev, u_s_dev, self.dim).to(dtype=self.cache_dtype)
+                v_deq = _dequantize_int4_packed(v_q_dev, v_s_dev, self.dim).to(dtype=self.cache_dtype)
+            else:
+                u_deq = (u_q_dev.float() * u_s_dev.float().unsqueeze(-1)).to(dtype=self.cache_dtype)
+                v_deq = (v_q_dev.float() * v_s_dev.float().unsqueeze(-1)).to(dtype=self.cache_dtype)
 
             self.cache_u.index_copy_(0, victim_slots, u_deq)
             self.cache_v.index_copy_(0, victim_slots, v_deq)

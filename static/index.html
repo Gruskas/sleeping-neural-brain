@@ -241,104 +241,67 @@
     }
     .tf-brain .tf-role { color: #6ee7b7; }
 
-    /* Auto-Trening Pipeline */
-    .pipe-model-card {
-      background: rgba(15, 23, 42, 0.78);
-      border: 1px solid rgba(56, 189, 248, 0.25);
-      border-radius: 9px;
-      padding: 7px 10px;
-      font-size: 12px;
-      color: #cbd5e1;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 8px;
-      flex-wrap: wrap;
-    }
-    .pipe-presets { display: flex; gap: 6px; flex-wrap: wrap; }
-    .pipe-presets button { font-size: 11.5px; padding: 5px 10px; }
-    .pipe-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-      gap: 8px;
-    }
-    .pipe-stage {
+    /* Unified 4-Phase Training, Live VRAM Breakdown, [MYŚL] & Eval-30 */
+    .vram-bd-box {
       background: rgba(15, 23, 42, 0.65);
       border: 1px solid #1e293b;
-      border-radius: 9px;
-      padding: 8px 10px;
+      border-radius: 8px;
+      padding: 6px 8px;
       display: flex;
       flex-direction: column;
-      gap: 6px;
+      gap: 5px;
     }
-    .pipe-stage-head {
+    .vram-seg-bar {
+      height: 7px;
+      border-radius: 999px;
+      background: #1e293b;
+      overflow: hidden;
       display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 6px;
-      font-size: 12.5px;
-      font-weight: 600;
-      color: #e2e8f0;
     }
-    .pipe-stage-head label {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      cursor: pointer;
-    }
-    .pipe-fields {
+    .vram-bd-grid {
       display: flex;
       flex-wrap: wrap;
-      gap: 6px 10px;
-      font-size: 11.5px;
+      gap: 4px 10px;
+      font-size: 11px;
       color: var(--muted);
     }
-    .pipe-field {
-      display: flex;
-      flex-direction: column;
-      gap: 2px;
-      min-width: 92px;
-      flex: 1;
-    }
-    .pipe-field input[type="number"], .pipe-field select {
-      padding: 4px 6px;
-      font-size: 11.5px;
-      min-width: 0;
-      width: 100%;
-    }
-    .pipe-chk {
-      display: flex;
-      align-items: center;
-      gap: 5px;
-      font-size: 11.5px;
-      color: #cbd5e1;
-      cursor: pointer;
-    }
-    .pipe-tracker {
-      background: rgba(8, 145, 178, 0.10);
-      border: 1px solid rgba(56, 189, 248, 0.35);
-      border-radius: 10px;
-      padding: 9px 11px;
-      display: none;
-      flex-direction: column;
+    .ut-phase-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
       gap: 6px;
     }
-    .pipe-tracker.visible { display: flex; }
-    .pipe-step-row {
+    @media (max-width: 720px) { .ut-phase-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    .ut-phase-card {
+      background: rgba(15, 23, 42, 0.7);
+      border: 1px solid #1e293b;
+      border-radius: 8px;
+      padding: 6px 8px;
+      font-size: 11.5px;
       display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 8px;
-      font-size: 12px;
-      padding: 3px 6px;
-      border-radius: 6px;
-      background: rgba(15, 23, 42, 0.55);
+      flex-direction: column;
+      gap: 3px;
     }
-    .pipe-status-running { color: #38bdf8; font-weight: 600; }
-    .pipe-status-done { color: #34d399; font-weight: 600; }
-    .pipe-status-stopped { color: #fbbf24; font-weight: 600; }
-    .pipe-status-error { color: #f87171; font-weight: 600; }
-    .pipe-status-pending, .pipe-status-skipped { color: #94a3b8; }
+    .ut-phase-card.running { border-color: var(--cyan); background: rgba(8, 145, 178, 0.14); }
+    .ut-phase-card.done { border-color: rgba(52, 211, 153, 0.55); background: rgba(16, 185, 129, 0.10); }
+    .ut-probe-box, .eval30-box {
+      background: rgba(15, 23, 42, 0.65);
+      border: 1px solid #1e293b;
+      border-radius: 8px;
+      padding: 7px 9px;
+      font-size: 11.5px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .chat-thought-trace {
+      background: rgba(168, 85, 247, 0.12);
+      border-left: 3px solid var(--purple);
+      border-radius: 6px;
+      padding: 5px 8px;
+      margin-bottom: 6px;
+      font-size: 11.5px;
+      color: #e9d5ff;
+    }
 
     /* Chat */
     .llm-banner {
@@ -482,7 +445,7 @@
     .recall-details li { margin-bottom: 2px; }
 
     .chat-input-row { display: flex; gap: 8px; align-items: flex-end; }
-    input[type="text"], textarea {
+    input[type="text"], input[type="number"], textarea {
       width: 100%;
       background: #070d1a;
       color: var(--text);
@@ -492,6 +455,11 @@
       font-size: 13.5px;
       font-family: inherit;
     }
+    input[type="number"] {
+      padding: 6px 9px;
+      font-size: 12.5px;
+      color-scheme: dark;
+    }
     textarea#chatInput {
       resize: none;
       min-height: 40px;
@@ -499,7 +467,46 @@
       overflow-y: auto;
       line-height: 1.4;
     }
-    input[type="text"]:focus, textarea:focus { outline: none; border-color: var(--cyan); }
+    input[type="text"]:focus, input[type="number"]:focus, textarea:focus { outline: none; border-color: var(--cyan); }
+    .ut-preset-row {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    .ut-preset-btn {
+      font-size: 11.5px;
+      padding: 5px 10px;
+      border-radius: 8px;
+      background: #0b1324;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .ut-preset-btn:hover { border-color: var(--cyan); color: var(--text); }
+    .ut-preset-btn.active {
+      background: rgba(56, 189, 248, 0.14);
+      border-color: var(--cyan);
+      color: #e0f2fe;
+      font-weight: 600;
+    }
+    .ut-controls-grid {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      align-items: flex-end;
+    }
+    .ut-field-group {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .ut-field-label {
+      font-size: 10.5px;
+      color: var(--muted);
+      line-height: 1.1;
+      white-space: nowrap;
+    }
     .chips { display: flex; flex-wrap: wrap; gap: 6px; }
     .chip {
       font-size: 11.5px;
@@ -600,6 +607,115 @@
     .tag-STUDY { color: var(--cyan); font-weight: 700; }
     .tag-WAKE { color: var(--green); font-weight: 700; }
     .tag-INIT { color: #cbd5e1; }
+    .tag-TRAIN { color: var(--cyan); font-weight: 700; }
+    .tag-ERROR { color: #f87171; font-weight: 700; }
+
+    /* Bio-Telemetry, NeuroScale-5080 & Developmental Stage Panels */
+    .bio-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(310px, 1fr));
+      gap: 10px;
+      padding: 10px 18px 0;
+    }
+    .bio-card {
+      background: var(--card, #0f172a);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 11px 13px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      min-width: 0;
+    }
+    .bio-card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-size: 12.5px;
+      font-weight: 700;
+    }
+    .chem-row {
+      display: grid;
+      grid-template-columns: 74px 1fr 48px;
+      align-items: center;
+      gap: 8px;
+      font-size: 11.5px;
+    }
+    .chem-bar-bg {
+      height: 7px;
+      background: #1e293b;
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .chem-bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      transition: width 0.25s ease;
+    }
+    .bio-mini-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 11.5px;
+    }
+    .bio-mini-table th, .bio-mini-table td {
+      padding: 3px 5px;
+      border-bottom: 1px solid rgba(148, 163, 184, 0.12);
+      text-align: left;
+    }
+    .bio-mini-table th { color: var(--muted); font-weight: 600; }
+    .bio-pill {
+      display: inline-block;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 10.5px;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+    }
+    .pill-ok { background: rgba(34, 197, 94, 0.16); color: #4ade80; border: 1px solid rgba(34, 197, 94, 0.35); }
+    .pill-warn { background: rgba(245, 158, 11, 0.16); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.35); }
+    .pill-err { background: rgba(239, 68, 68, 0.16); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.35); }
+    .pill-info { background: rgba(56, 189, 248, 0.16); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.35); }
+    .stage-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 6px;
+    }
+    @media (max-width: 720px) {
+      .stage-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    .stage-tile {
+      background: #0b1220;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 8px;
+      font-size: 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .stage-tile.active-stage {
+      border-color: var(--cyan);
+      box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.25);
+    }
+    .ns-toggle-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+    .ns-toggle-btn {
+      padding: 4px 9px;
+      font-size: 11.5px;
+      border-radius: 7px;
+      cursor: pointer;
+    }
+    .ns-toggle-btn.on {
+      background: rgba(34, 197, 94, 0.2);
+      border-color: #22c55e;
+      color: #86efac;
+    }
   </style>
 </head>
 <body>
@@ -692,225 +808,226 @@
     </div>
   </section>
 
+  <!-- BIO-TELEMETRY, NEUROSCALE-5080 PERFORMANCE & DEVELOPMENTAL STAGES (2y -> 12y) -->
+  <section class="bio-grid" id="bioDashboardSection">
+    <!-- CARD 1: BIO-TELEMETRIA NA ŻYWO -->
+    <div class="bio-card">
+      <div class="bio-card-head">
+        <span>🧠 Bio-Telemetria Rdzenia (AdLIF · Chemia · BG)</span>
+        <span id="bioFeBadge" class="bio-pill pill-info">FE: 0.00</span>
+      </div>
+
+      <div style="display:flex;flex-direction:column;gap:4px">
+        <div class="chem-row">
+          <span class="sub">DA (Dop.)</span>
+          <div class="chem-bar-bg"><div id="chemDaBar" class="chem-bar-fill" style="width:25%;background:var(--amber)"></div></div>
+          <strong id="chemDaVal" style="text-align:right">0.50</strong>
+        </div>
+        <div class="chem-row">
+          <span class="sub">ACh (Zapis)</span>
+          <div class="chem-bar-bg"><div id="chemAchBar" class="chem-bar-fill" style="width:55%;background:var(--cyan)"></div></div>
+          <strong id="chemAchVal" style="text-align:right">0.55</strong>
+        </div>
+        <div class="chem-row">
+          <span class="sub">NE (Uwaga)</span>
+          <div class="chem-bar-bg"><div id="chemNeBar" class="chem-bar-fill" style="width:18%;background:#f87171"></div></div>
+          <strong id="chemNeVal" style="text-align:right">0.35</strong>
+        </div>
+        <div class="chem-row">
+          <span class="sub">5-HT (Cierpl.)</span>
+          <div class="chem-bar-bg"><div id="chemHtBar" class="chem-bar-fill" style="width:40%;background:var(--purple)"></div></div>
+          <strong id="chemHtVal" style="text-align:right">0.40</strong>
+        </div>
+        <div class="chem-row">
+          <span class="sub">CA1 Nowość</span>
+          <div class="chem-bar-bg"><div id="chemNovBar" class="chem-bar-fill" style="width:0%;background:#38bdf8"></div></div>
+          <strong id="chemNovVal" style="text-align:right">0.00</strong>
+        </div>
+        <div class="chem-row">
+          <span class="sub">Presja snu</span>
+          <div class="chem-bar-bg"><div id="chemSleepBar" class="chem-bar-fill" style="width:0%;background:var(--indigo)"></div></div>
+          <strong id="chemSleepVal" style="text-align:right">0%</strong>
+        </div>
+      </div>
+
+      <table class="bio-mini-table">
+        <thead>
+          <tr><th>Warstwa</th><th>Rate</th><th>Sparsity</th><th>E/I</th><th>Alarm</th></tr>
+        </thead>
+        <tbody id="bioLayersBody">
+          <tr><td>L1</td><td>0.04</td><td>4.0%</td><td>1.00</td><td><span class="bio-pill pill-ok">OK</span></td></tr>
+        </tbody>
+      </table>
+
+      <div style="display:flex;flex-wrap:wrap;gap:8px;font-size:11.5px;color:var(--muted)">
+        <span>BG: <strong id="bioBgAction" style="color:var(--text)">—</strong> (D1 <strong id="bioBgD1">0.00</strong> / D2 <strong id="bioBgD2">0.00</strong> · <span id="bioBgCounts">0/0/0</span>)</span>
+        <span>Słuch Broca→L1: <strong id="bioAudVal" style="color:var(--cyan)">PE 0.00 · rep 0.00</strong> <span id="bioAudBadge" class="bio-pill pill-ok">OK</span></span>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:10px;font-size:11.5px;color:var(--muted)">
+        <span>CA3 (sparse): <strong id="bioCa3Val" style="color:var(--text)">0 ep · 0.0 MB</strong> (DG <span id="bioDgSparsity">0.10%</span>)</span>
+        <span>SHY: <strong id="bioShyVal" style="color:var(--purple)">0 przyciętych · +0 przełącz.</strong></span>
+      </div>
+    </div>
+
+    <!-- CARD 2: WYDAJNOŚĆ I NEUROSCALE-5080 -->
+    <div class="bio-card">
+      <div class="bio-card-head">
+        <span>⚡ Wydajność i NeuroScale-5080</span>
+        <span id="nsLimitBadge" class="bio-pill pill-ok">LIMITY OK</span>
+      </div>
+
+      <div style="display:flex;flex-direction:column;gap:4px">
+        <div class="chem-row">
+          <span class="sub">Peak VRAM</span>
+          <div class="chem-bar-bg"><div id="nsVramBar" class="chem-bar-fill" style="width:5%;background:var(--cyan)"></div></div>
+          <strong id="nsVramVal" style="text-align:right">0/14G</strong>
+        </div>
+        <div class="chem-row">
+          <span class="sub">Peak RAM</span>
+          <div class="chem-bar-bg"><div id="nsRamBar" class="chem-bar-fill" style="width:10%;background:var(--green)"></div></div>
+          <strong id="nsRamVal" style="text-align:right">0/16G</strong>
+        </div>
+        <div class="chem-row">
+          <span class="sub">Pinned RAM</span>
+          <div class="chem-bar-bg"><div id="nsPinBar" class="chem-bar-fill" style="width:0%;background:var(--purple)"></div></div>
+          <strong id="nsPinVal" style="text-align:right">0/10.5G</strong>
+        </div>
+      </div>
+
+      <div class="vram-bd-box" id="vramBreakdownBox">
+        <div style="display:flex;justify-content:space-between;align-items:center;font-size:11px">
+          <strong style="color:var(--text)">Rozkład VRAM na żywo</strong>
+          <span id="vramBreakdownTotal" class="sub">Alloc 0 MB · Res 0 MB</span>
+        </div>
+        <div class="vram-seg-bar" title="Broca (fiolet) · Wernicke (cyjan) · Kora (zielony) · Hipokamp (bursztyn) · Inne (różowy) · Overhead (szary)">
+          <div id="vramSegBroca" style="width:0%;background:#a855f7"></div>
+          <div id="vramSegWernicke" style="width:0%;background:#38bdf8"></div>
+          <div id="vramSegCortex" style="width:0%;background:#34d399"></div>
+          <div id="vramSegHippo" style="width:0%;background:#fbbf24"></div>
+          <div id="vramSegOther" style="width:0%;background:#f43f5e"></div>
+          <div id="vramSegOverhead" style="width:0%;background:#64748b"></div>
+        </div>
+        <div class="vram-bd-grid">
+          <span>Broca: <strong id="vramBrocaMb" style="color:#c084fc">0 MB</strong></span>
+          <span>Wernicke: <strong id="vramWernickeMb" style="color:var(--cyan)">0 MB</strong></span>
+          <span>Kora: <strong id="vramCortexMb" style="color:var(--green)">0 MB</strong></span>
+          <span>Hipokamp: <strong id="vramHippoMb" style="color:var(--amber)">0 MB</strong></span>
+          <span>Inne: <strong id="vramOtherMb" style="color:#fb7185">0 MB</strong></span>
+          <span>Reserved: <strong id="vramReservedMb" style="color:var(--text)">0 MB</strong></span>
+        </div>
+      </div>
+
+      <div style="display:flex;flex-wrap:wrap;gap:10px;font-size:11.5px;color:var(--muted)">
+        <span>Kora: <strong id="nsTickMs" style="color:var(--cyan)">0.0 ms/tick</strong></span>
+        <span>Zegar: <strong id="nsClockMode" style="color:var(--text)">Graph_Full</strong> (<span id="nsClockDist">0/0/0</span>)</span>
+        <span>Synapsy: <strong id="nsSynMode" style="color:var(--green)">FP8</strong></span>
+        <span>Broca FFN: <strong id="nsBrocaFfn" style="color:var(--amber)">MOE</strong> (<span id="nsPeerInfo">hit 0% · 0 MB</span>)</span>
+        <span>Trening: <strong id="nsTrainTp" style="color:var(--text)">—</strong></span>
+      </div>
+
+      <div class="ns-toggle-row">
+        <button id="btnToggleEgc" class="ns-toggle-btn" onclick="toggleNeuroScaleFlag('egc')" title="Wieloczęstotliwościowy zegar ErrorGatedClock (L1/L2/PFC)">ErrorGatedClock: WYŁ</button>
+        <button id="btnToggleInt4" class="ns-toggle-btn" onclick="toggleNeuroScaleFlag('int4')" title="Magazyn główny kory SWBSR + NVFP4 (4–16× większa gęstość neuronów)">SWBSR+NVFP4: WYŁ</button>
+        <select id="nsProfileSel" onchange="applyNeuroScaleProfile(this.value)" style="font-size:11.5px;padding:4px 7px">
+          <option value="COMPACT">COMPACT (4.5G)</option>
+          <option value="STANDARD_5080">STANDARD_5080 (11G)</option>
+          <option value="MAX_5080_16G">MAX_5080_16G (13.8G)</option>
+        </select>
+        <span id="nsProfValBadge" class="bio-pill pill-ok">HW OK</span>
+      </div>
+    </div>
+
+    <!-- CARD 3: ROZWÓJ WIEKOWY 2y -> 5y -> 8y -> 12y -->
+    <div class="bio-card">
+      <div class="bio-card-head">
+        <span>🌱 Rozwój Wiekowy (2y → 5y → 8y → 12y)</span>
+        <span id="devStageBadge" class="bio-pill pill-info">Etap: 5y</span>
+      </div>
+
+      <div class="stage-grid" id="devStageGrid">
+        <div class="stage-tile"><strong>2y</strong><span class="sub">Brak wyniku</span></div>
+        <div class="stage-tile"><strong>5y</strong><span class="sub">Brak wyniku</span></div>
+        <div class="stage-tile"><strong>8y</strong><span class="sub">Brak wyniku</span></div>
+        <div class="stage-tile"><strong>12y</strong><span class="sub">Brak wyniku</span></div>
+      </div>
+
+      <div class="ns-toggle-row" style="margin-top:auto">
+        <select id="devStageSel" style="font-size:11.5px;padding:4px 7px">
+          <option value="2y">Etap 2y (2-latek)</option>
+          <option value="5y" selected>Etap 5y (5-latek)</option>
+          <option value="8y">Etap 8y (8-latek)</option>
+          <option value="12y">Etap 12y (12-latek)</option>
+        </select>
+        <label style="display:flex;align-items:center;gap:4px;font-size:11.5px;color:var(--muted);cursor:pointer">
+          <input id="devTrainBrocaChk" type="checkbox" checked /> Broca+EWC
+        </label>
+        <button id="devRunStageBtn" onclick="runDevelopmentalStageUI()" style="padding:4px 10px;font-size:11.5px">▶ Uruchom etap</button>
+      </div>
+    </div>
+  </section>
+
   <main class="layout">
-    <!-- LEFT: CLEAN TABBED TRAINING CENTER + DISTRACTION-FREE CHAT -->
+    <!-- LEFT: UNIFIED 4-PHASE TRAINING PROGRAM + CHAT -->
     <div class="col">
-      <section class="panel">
+      <section class="panel" id="unifiedTrainingPanel">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-          <div class="tabs" style="margin:0">
-            <button id="trTab-pipeline" class="tab-btn active" onclick="setTrainTab('pipeline')">🚀 Auto-Trening</button>
-            <button id="trTab-teacher" class="tab-btn" onclick="setTrainTab('teacher')">Nauczyciel (Bielik → Mózg)</button>
-            <button id="trTab-parquet" class="tab-btn" onclick="setTrainTab('parquet')">Korpus Parquet</button>
-            <button id="trTab-web" class="tab-btn" onclick="setTrainTab('web')">Sieć i podstawy</button>
-          </div>
-          <button id="stopStudyBtn" class="danger" onclick="stopStudy()" style="display:none;padding:5px 10px;font-size:12px">Stop</button>
-        </div>
-
-        <!-- TAB 0: Full Auto-Training Pipeline -->
-        <div id="trPane-pipeline" style="display:flex;flex-direction:column;gap:8px">
-          <div id="pipeModelInfo" class="pipe-model-card">
-            <span>🧬 Model: ładowanie...</span>
-            <span class="sub">VRAM / RAM: —</span>
-          </div>
-
-          <div class="pipe-presets">
-            <button type="button" onclick="applyPipelinePreset('quick')" title="Szybki test wszystkich etapów (~10 min)">⚡ Szybki test (~10 min)</button>
-            <button type="button" onclick="applyPipelinePreset('standard')" title="Zalecany pełny trening (~45-60 min)">🎯 Standard (~45–60 min)</button>
-            <button type="button" onclick="applyPipelinePreset('full')" title="Długi trening nocny pod duże modele / PEER">🌙 Pełny / Nocny</button>
-            <button type="button" onclick="applyPipelinePreset('llm_pro')" title="Tryb LLM-Pro: kontekst dosłowny + encyklopedia faktów + Artykuły na Medal" style="border-color:var(--cyan);color:var(--cyan)">🧠 Tryb LLM-Pro (Kontekst + Fakty)</button>
-          </div>
-
-          <div class="pipe-grid">
-            <div class="pipe-stage">
-              <div class="pipe-stage-head">
-                <label><input type="checkbox" id="pp_pq_en" checked onchange="savePipelinePlanToStorage()"> 1. Korpus Parquet (Polski)</label>
-              </div>
-              <div class="pipe-fields">
-                <div class="pipe-field" style="flex:1 1 100%">
-                  <span>Plik korpusu</span>
-                  <select id="pp_pq_file" onchange="savePipelinePlanToStorage()">
-                    <option value="__ALL__" selected>Wszystkie pliki Parquet</option>
-                  </select>
-                </div>
-                <div class="pipe-field">
-                  <span>Max kroków</span>
-                  <input type="number" id="pp_pq_steps" min="1" max="500000" value="8000" onchange="savePipelinePlanToStorage()" />
-                </div>
-                <div class="pipe-field">
-                  <span>Target loss</span>
-                  <input type="number" id="pp_pq_loss" min="0.05" max="10" step="0.05" value="1.55" onchange="savePipelinePlanToStorage()" />
-                </div>
-                <div class="pipe-field">
-                  <span>Batch (0=auto)</span>
-                  <input type="number" id="pp_pq_bs" min="0" max="512" value="0" onchange="savePipelinePlanToStorage()" />
-                </div>
-              </div>
-            </div>
-
-            <div class="pipe-stage">
-              <div class="pipe-stage-head">
-                <label><input type="checkbox" id="pp_bd_en" checked onchange="savePipelinePlanToStorage()"> 2. Bielik: Dialogi</label>
-              </div>
-              <div class="pipe-fields">
-                <div class="pipe-field">
-                  <span>Liczba dialogów (0–2000)</span>
-                  <input type="number" id="pp_bd_num" min="0" max="2000" value="400" onchange="savePipelinePlanToStorage()" />
-                </div>
-              </div>
-              <div class="sub">Tylko generacja do bazy (bez dublowania treningu Broki).</div>
-            </div>
-
-            <div class="pipe-stage">
-              <div class="pipe-stage-head">
-                <label><input type="checkbox" id="pp_br_en" checked onchange="savePipelinePlanToStorage()"> 3. Bielik: Rozumowanie</label>
-              </div>
-              <div class="pipe-fields">
-                <div class="pipe-field">
-                  <span>Przykłady (0–1200)</span>
-                  <input type="number" id="pp_br_num" min="0" max="1200" value="200" onchange="savePipelinePlanToStorage()" />
-                </div>
-              </div>
-              <div class="sub">Relacje + Logika + Niewiedza (wspólny transfer CPU/GPU z etapem 2).</div>
-            </div>
-
-            <div class="pipe-stage">
-              <div class="pipe-stage-head">
-                <label><input type="checkbox" id="pp_dt_en" checked onchange="savePipelinePlanToStorage()"> 4. Trening Dialogów i Rozumowania</label>
-              </div>
-              <div class="pipe-fields">
-                <div class="pipe-field">
-                  <span>Epoki (10–600)</span>
-                  <input type="number" id="pp_dt_ep" min="10" max="600" value="65" onchange="savePipelinePlanToStorage()" />
-                </div>
-                <div class="pipe-field">
-                  <span>Target loss</span>
-                  <input type="number" id="pp_dt_loss" min="0.01" max="10" step="0.02" value="0.65" onchange="savePipelinePlanToStorage()" />
-                </div>
-              </div>
-              <div class="pipe-fields">
-                <label class="pipe-chk"><input type="checkbox" id="pp_dt_freeze" checked onchange="savePipelinePlanToStorage()"> Zamroź Wernicke (stabilne SDR)</label>
-                <label class="pipe-chk"><input type="checkbox" id="pp_dt_recall" checked onchange="savePipelinePlanToStorage()"> Ucz czytania slotów Hipokampu</label>
-                <label class="pipe-chk"><input type="checkbox" id="pp_dt_verbatim" checked onchange="savePipelinePlanToStorage()"> Kontekst dosłowny (tryb LLM)</label>
-                <label class="pipe-chk"><input type="checkbox" id="pp_dt_factqa" checked onchange="savePipelinePlanToStorage()"> Baza Faktów Q&amp;A + [Pamięć]</label>
-              </div>
-            </div>
-
-            <div class="pipe-stage">
-              <div class="pipe-stage-head">
-                <label><input type="checkbox" id="pp_kn_en" checked onchange="savePipelinePlanToStorage()"> 5. Zasilenie Hipokampu i Sieci</label>
-              </div>
-              <div class="pipe-fields">
-                <label class="pipe-chk"><input type="checkbox" id="pp_kn_elem" checked onchange="savePipelinePlanToStorage()"> Szkoła Podstawowa</label>
-                <label class="pipe-chk"><input type="checkbox" id="pp_kn_course" checked onchange="savePipelinePlanToStorage()"> Kurs łączenia pojęć</label>
-                <label class="pipe-chk"><input type="checkbox" id="pp_kn_curated" checked onchange="savePipelinePlanToStorage()"> Baza Faktów (Encyklopedia)</label>
-                <label class="pipe-chk"><input type="checkbox" id="pp_kn_facts" checked onchange="savePipelinePlanToStorage()"> Fakty i logika z Bielika</label>
-              </div>
-              <div class="pipe-fields">
-                <div class="pipe-field">
-                  <span>Wiki Medalowe (0–250)</span>
-                  <input type="number" id="pp_kn_wiki_feat" min="0" max="250" value="30" onchange="savePipelinePlanToStorage()" />
-                </div>
-                <div class="pipe-field">
-                  <span>Turbo-tematy z sieci (0–300)</span>
-                  <input type="number" id="pp_kn_turbo" min="0" max="300" value="0" onchange="savePipelinePlanToStorage()" />
-                </div>
-              </div>
-            </div>
-
-            <div class="pipe-stage">
-              <div class="pipe-stage-head">
-                <label><input type="checkbox" id="pp_sl_en" checked onchange="savePipelinePlanToStorage()"> 6. Konsolidacja Snu</label>
-              </div>
-              <div class="pipe-fields">
-                <div class="pipe-field">
-                  <span>Cykle NREM + SHY + REM (1–5)</span>
-                  <input type="number" id="pp_sl_cyc" min="1" max="5" value="1" onchange="savePipelinePlanToStorage()" />
-                </div>
-              </div>
-              <div class="sub">Buduje pamięć trwałą oraz mosty skojarzeniowe 2-hop REM.</div>
-            </div>
-          </div>
-
-          <div class="study-row">
-            <button id="pipeStartBtn" class="primary" onclick="startTrainingPipeline()" style="flex:1">🚀 Start pełnego treningu</button>
-            <button id="pipeStopBtn" class="danger" onclick="stopStudy()" disabled>⏹ Stop</button>
-          </div>
-
-          <div id="pipelineTracker" class="pipe-tracker">
-            <div style="display:flex;justify-content:space-between;align-items:center;font-size:12.5px">
-              <strong id="pipeTrackerTitle">🚀 Auto-Trening</strong>
-              <span id="pipeTrackerMeta" class="sub">0% · 0.0s</span>
-            </div>
-            <div class="bar-bg"><div id="pipeOverallBar" class="bar-fill" style="width:0%;background:var(--green)"></div></div>
-            <div id="pipeStagesList" style="display:flex;flex-direction:column;gap:4px"></div>
+          <strong style="font-size:13.5px">🎓 Zunifikowany Program Uczenia (Faza 1 Język → 2 Pamięć → 3 Myślenie → 4 Zadania)</strong>
+          <div style="display:flex;gap:6px;align-items:center">
+            <span id="utStatusBadge" class="bio-pill pill-info">GOTOWY</span>
+            <button id="stopStudyBtn" class="danger" onclick="stopStudy()" style="display:none;padding:4px 10px;font-size:12px">⏹ Stop</button>
           </div>
         </div>
 
-        <!-- TAB 1: Bielik Teacher -> Self-Sufficient Brain Distillation -->
-        <div id="trPane-teacher" style="display:none;flex-direction:column;gap:8px">
-          <div class="study-row">
-            <select id="teacherDialoguesCount" title="Ile nowych naturalnych polskich dialogów ma wygenerować Bielik dla Twojego mózgu">
-              <option value="40">40 nowych dialogów (szybka sesja ~1 min)</option>
-              <option value="100" selected>100 nowych dialogów (~2–3 min)</option>
-              <option value="250">250 nowych dialogów (solidna baza)</option>
-              <option value="500">500 nowych dialogów (długa sesja)</option>
-            </select>
-            <button id="teacherBtn" class="primary" onclick="startBielikTeacher(false)" style="flex:1">Ucz mój mózg z Bielikiem</button>
-            <button id="teacherRetrainBtn" onclick="startBielikTeacher(true)" title="Wytrenuj własny mózg na już zapisanych dialogach bez ładowania Bielika">Trenuj na zebranych</button>
-            <button id="teacherPreviewBtn" onclick="loadSavedTeacherDialogues()" title="Pokaż zapisane rozmowy wygenerowane przez Bielika">Podgląd dialogów</button>
-          </div>
-          <div class="study-row">
-            <select id="reasoningSamplesCount" title="Ile przykładów rozumowania (po równo: Relacje, Logika, Niewiedza) ma wygenerować Bielik">
-              <option value="60">60 przykładów (3×20 · szybka)</option>
-              <option value="90" selected>90 przykładów (3×30 · zalecana)</option>
-              <option value="150">150 przykładów (3×50 · solidna)</option>
-              <option value="300">300 przykładów (3×100 · głęboka)</option>
-            </select>
-            <button id="teacherReasoningBtn" class="primary" onclick="startBielikReasoning(false)" style="flex:1">🧠 Ucz rozumowania z Bielikiem (Relacje + Logika + Niewiedza)</button>
-            <button id="teacherReasoningRetrainBtn" onclick="startBielikReasoning(true)" title="Wytrenuj mózg na już zapisanych przykładach rozumowania bez ładowania Bielika">Trenuj rozumowanie</button>
-          </div>
-          <div class="sub" id="teacherInfo">Bielik generuje naturalne polskie dialogi na GPU, po czym zostaje wyładowany z VRAM, a Twój własny mózg uczy się z nich samodzielnie pisać.</div>
+        <div class="ut-phase-grid" id="utPhasesGrid">
+          <div class="ut-phase-card"><strong>1. Język (2y)</strong><span class="sub">Oczekuje</span></div>
+          <div class="ut-phase-card"><strong>2. Pamięć (5y)</strong><span class="sub">Oczekuje</span></div>
+          <div class="ut-phase-card"><strong>3. Myślenie (8y)</strong><span class="sub">Oczekuje</span></div>
+          <div class="ut-phase-card"><strong>4. Zadania (12y)</strong><span class="sub">Oczekuje</span></div>
         </div>
 
-        <!-- TAB 2: Parquet Corpus GPU Pre-Training -->
-        <div id="trPane-parquet" style="display:none;flex-direction:column;gap:8px">
-          <div class="study-row">
-            <select id="parquetFile" title="Wybierz plik Parquet lub wszystkie naraz">
-              <option value="__ALL__" selected>Wszystkie pliki Parquet</option>
-            </select>
-            <select id="parquetSteps" title="Liczba kroków treningu polskiego na GPU">
-              <option value="1000">1 000 kroków</option>
-              <option value="5000" selected>5 000 kroków</option>
-              <option value="25000">25 000 kroków</option>
-              <option value="50000">50 000 kroków</option>
-              <option value="100000">100 000 kroków</option>
-              <option value="250000">250 000 kroków</option>
-              <option value="500000">500 000 kroków</option>
-            </select>
-            <button id="parquetBtn" class="primary" onclick="trainPolishParquet()" style="flex:1">Trenuj z Parquet</button>
-          </div>
+        <div class="ut-preset-row" id="utPresetRow">
+          <span class="sub" style="margin-right:2px">Preset czasu:</span>
+          <button type="button" id="utPreset-fast" class="ut-preset-btn" onclick="selectUtPreset('fast')">⚡ Szybki test (~5 min)</button>
+          <button type="button" id="utPreset-standard" class="ut-preset-btn active" onclick="selectUtPreset('standard')">🎯 Trening właściwy (~45–60 min)</button>
+          <button type="button" id="utPreset-overnight" class="ut-preset-btn" onclick="selectUtPreset('overnight')">🌙 Pełny / Nocny (kilka godzin)</button>
         </div>
 
-        <!-- TAB 3: Web Study & Foundations -->
-        <div id="trPane-web" style="display:none;flex-direction:column;gap:8px">
-          <div class="study-row">
-            <input id="studyInput" type="text" placeholder="Temat lub URL (np. czarne dziury, Rust, https://pl.wikipedia.org/...)" onkeydown="if(event.key==='Enter') startStudy()" />
-            <select id="studyRounds">
-              <option value="2">2 rundy</option>
-              <option value="4" selected>4 rundy</option>
-              <option value="6">6 rund</option>
+        <div class="ut-controls-grid">
+          <div class="ut-field-group" style="flex:1;min-width:210px">
+            <label for="utModeSel" class="ut-field-label">Zakres programu</label>
+            <select id="utModeSel" title="Wybierz pełny cykl 1→2→3→4 lub jedną fazę">
+              <option value="full" selected>Pełny cykl (Faza 1 → 2 → 3 → 4)</option>
+              <option value="1">Faza 1 · Język (Polski UTF-8 + Słuch)</option>
+              <option value="2">Faza 2 · Pamięć (Fakty CA3 + Nie wiem)</option>
+              <option value="3">Faza 3 · Myślenie ([MYŚL]→[ODP] + Dialog)</option>
+              <option value="4">Faza 4 · Zadania (6 kategorii + One-shot)</option>
             </select>
-            <button id="studyBtn" class="study-btn" onclick="startStudy()">Ucz z sieci</button>
           </div>
-          <div class="chips">
-            <button id="schoolBtn" onclick="installSchoolFoundation()" style="padding:5px 10px;font-size:12px">Podstawy szkolne</button>
-            <button id="courseBtn" onclick="startConceptCourse()" style="padding:5px 10px;font-size:12px" title="60 modułów przyczynowości, analogii i twórczego budowania zdań">🎓 Kurs Wiedzy i Łączenia Pojęć (60 modułów)</button>
-            <button id="factsStudyBtn" onclick="startFactKnowledgeStudy()" style="padding:5px 10px;font-size:12px" title="105+ sprawdzonych haseł encyklopedycznych + Artykuły na Medal Wikipedii PL">📚 Baza Faktów (Encyklopedia + Wiki Medalowe)</button>
-            <button id="trainLangBtn" onclick="trainLanguageNow()" style="padding:5px 10px;font-size:12px">Wykształć dialogi</button>
-            <button id="continuousStudyBtn" onclick="startContinuousLearning(60)" style="padding:5px 10px;font-size:12px">Auto-nauka 1h</button>
-            <button id="schoolWebBtn" onclick="startSchoolWebCourse()" style="padding:5px 10px;font-size:12px">Kurs z Wikipedii</button>
-            <button id="turboStudyBtn" onclick="startTurboLearn(200)" style="padding:5px 10px;font-size:12px">Turbo-nauka (200)</button>
+          <div class="ut-field-group">
+            <label for="utParquetSteps" class="ut-field-label" id="utParquetStepsLbl">Kroki Fazy 1 (Parquet, cel ≤ 1.15)</label>
+            <input id="utParquetSteps" type="number" min="8" max="50000" value="4000" style="width:128px" title="Maksymalna liczba kroków strumienia Parquet + JSONL w Fazie 1 (wczesne zatrzymanie po osiągnięciu celu loss)" />
           </div>
+          <div class="ut-field-group">
+            <label for="utDialogueEpochs" class="ut-field-label" id="utDialogueEpochsLbl">Max epok Faz 2–4 (cel ≤ 0.65)</label>
+            <input id="utDialogueEpochs" type="number" min="2" max="300" value="85" style="width:118px" title="Maksymalna liczba epok w Fazach 2, 3 i 4 (wczesne zatrzymanie po osiągnięciu celu loss)" />
+          </div>
+          <label style="display:flex;align-items:center;gap:4px;font-size:11.5px;color:var(--muted);cursor:pointer;padding-bottom:6px">
+            <input id="utUseBielik" type="checkbox" checked /> Bielik (podproces)
+          </label>
+          <label style="display:flex;align-items:center;gap:4px;font-size:11.5px;color:var(--muted);cursor:pointer;padding-bottom:6px">
+            <input id="utSleepAfter" type="checkbox" checked /> Sen po fazie
+          </label>
+          <button id="utStartBtn" class="primary" onclick="startUnifiedTraining()">▶ Start programu</button>
+          <button id="eval30Btn" onclick="runEval30UI()" title="Uruchom 30 rozłącznych testów (Dialog 8 · Myślenie 8 · Zadania 8 · OOD 6)">🧪 Test 30 zadań</button>
+        </div>
+
+        <div class="study-row">
+          <input id="studyInput" type="text" placeholder="Szybka nauka tematu z sieci (np. czarne dziury, Rust, URL Wikipedii)" onkeydown="if(event.key==='Enter') startStudy()" />
+          <select id="studyRounds">
+            <option value="2">2 rundy</option>
+            <option value="4" selected>4 rundy</option>
+          </select>
+          <button id="studyBtn" class="study-btn" onclick="startStudy()">Ucz z sieci</button>
         </div>
 
         <div id="studyProgress" class="study-progress">
@@ -922,10 +1039,13 @@
           <div id="studyAction" class="sub">Inicjalizacja...</div>
         </div>
 
+        <div id="utProbesBox" class="ut-probe-box" style="display:none"></div>
+        <div id="eval30Box" class="eval30-box" style="display:none"></div>
+
         <div id="trainingFeedWrap" class="train-feed-wrap">
           <div class="train-feed-head">
             <div>
-              <strong>💬 Co do siebie piszą podczas nauki</strong>
+              <strong>💬 Podgląd próbek treningowych ([MYŚL] / [ODP])</strong>
               <span id="trainingFeedLiveBadge" class="train-feed-live" style="display:none">NA ŻYWO</span>
               <span id="trainingFeedCount" style="margin-left:6px"></span>
             </div>
@@ -1025,11 +1145,13 @@
   <script>
     let latestState = null;
     let chatBusy = false;
+    let sleepInFlight = false;
+    let eval30InFlight = false;
+    let pollInFlight = false;
     let lastChatHash = "";
     let lastTrainingFeedHash = "";
     let lastLiveFeedSeq = 0;
     let trainingFeedCollapsed = false;
-    let savedDialoguesPreview = null;
     let activeMemTab = "hippo";
     const openRecallBoxes = new Set();
 
@@ -1122,16 +1244,27 @@
         ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }
         : {};
       const r = await fetch(path, opts);
-      return await r.json();
+      const txt = await r.text();
+      try {
+        return JSON.parse(txt);
+      } catch {
+        return { ok: false, error: txt || `HTTP ${r.status}` };
+      }
     }
 
-    async function poll() {
+    async function poll(force = false) {
+      if (pollInFlight && !force) return;
+      pollInFlight = true;
       try {
         const s = await api("/api/state");
-        latestState = s;
-        renderUI(s);
+        if (s && s.state_mode) {
+          latestState = s;
+          renderUI(s);
+        }
       } catch (e) {
         console.error("poll/renderUI error:", e);
+      } finally {
+        pollInFlight = false;
       }
     }
 
@@ -1291,8 +1424,11 @@
         let cls = isUser ? "msg msg-user" : "msg msg-assistant";
         if (kind === "morning_wakeup") cls += " msg-morning";
         if (kind === "study_start" || kind === "study_done") cls += " msg-study";
+        const thoughtHtml = (!isUser && m.meta && m.meta.thought_trace)
+          ? `<div class="chat-thought-trace"><strong>💭 [MYŚL]:</strong> ${escapeHtml(m.meta.thought_trace)}</div>`
+          : "";
         const pills = !isUser ? buildPillsAndDetails(m.meta, `m_${idx}`) : "";
-        return `<div class="${cls}">${formatMessage(m.content)}${pills}</div>`;
+        return `<div class="${cls}">${thoughtHtml}${formatMessage(m.content)}${pills}</div>`;
       }).join("");
 
       if (streamState.active) {
@@ -1330,8 +1466,9 @@
       badge.textContent = STATE_LABELS[s.state_mode] || s.state_mode;
 
       const gpu = s.gpu;
+      const vLimTxt = gpu.vram_limit_gb ? ` / max ${gpu.vram_limit_gb} GB` : "";
       document.getElementById("gpuBadge").textContent = gpu.cuda_available
-        ? `⚡ ${gpu.device_name} (${gpu.vram_allocated_mb} MB VRAM)`
+        ? `⚡ ${gpu.device_name} (${gpu.vram_allocated_mb} MB${vLimTxt} VRAM)`
         : "CPU";
 
       const lc = s.language_cortex;
@@ -1364,100 +1501,41 @@
         banner.textContent = `⏳ ${lc.status}`;
       }
 
-      const studying = s.study && s.study.active;
-      document.getElementById("sendBtn").disabled = chatBusy || !lc.ready || studying;
-      document.getElementById("studyBtn").disabled = !lc.ready || studying;
-      document.getElementById("schoolBtn").disabled = !lc.ready || studying;
-      const turboBtn = document.getElementById("turboStudyBtn");
-      if (turboBtn) turboBtn.disabled = !lc.ready || studying;
-      const tlBtn = document.getElementById("trainLangBtn");
-      if (tlBtn) tlBtn.disabled = !lc.ready || studying;
-      document.getElementById("schoolWebBtn").disabled = !lc.ready || studying;
-      const contBtn = document.getElementById("continuousStudyBtn");
-      if (contBtn) contBtn.disabled = !lc.ready || studying;
-
-      const tBtn = document.getElementById("teacherBtn");
-      const tRetrainBtn = document.getElementById("teacherRetrainBtn");
-      const tReasBtn = document.getElementById("teacherReasoningBtn");
-      const tReasRetrainBtn = document.getElementById("teacherReasoningRetrainBtn");
-      const tInfo = document.getElementById("teacherInfo");
-      const td = s.teacher_distill || {};
-      const savedDial = Number(td.saved_dialogues || 0);
-      const savedReas = Number(td.saved_reasoning || 0);
-      if (tBtn) tBtn.disabled = !lc.ready || studying;
-      if (tRetrainBtn) {
-        tRetrainBtn.disabled = !lc.ready || studying || savedDial === 0;
-        tRetrainBtn.textContent = savedDial > 0 ? `Trenuj na zebranych (${savedDial})` : "Trenuj na zebranych";
-      }
-      if (tReasBtn) tReasBtn.disabled = !lc.ready || studying;
-      if (tReasRetrainBtn) {
-        tReasRetrainBtn.disabled = !lc.ready || studying || savedReas === 0;
-        tReasRetrainBtn.textContent = savedReas > 0 ? `Trenuj rozumowanie (${savedReas})` : "Trenuj rozumowanie";
-      }
-      if (tInfo) {
-        tInfo.textContent = (savedDial > 0 || savedReas > 0)
-          ? `Zapisanych dialogów Bielika: ${savedDial} · Rozumowania (Relacje+Logika+Niewiedza): ${savedReas} · Samokorekta słuchowa: WŁ`
-          : "Bielik wygeneruje naturalne polskie dialogi na GPU, zostanie wyładowany z VRAM, a Twój własny mózg nauczy się z nich pisać.";
-      }
-
-      const pqBtn = document.getElementById("parquetBtn");
-      const pqFileSel = document.getElementById("parquetFile");
-      if (pqBtn) {
-        const pq = s.parquet_corpus || {};
-        const files = Array.isArray(pq.files) ? pq.files : [];
-        if (pqFileSel) {
-          const sig = files.length > 0
-            ? files.map(f => `${f.filename}:${f.size_mb}:${f.num_rows}`).join("|")
-            : "__EMPTY__";
-          if (pqFileSel.dataset.sig !== sig) {
-            const prevVal = pqFileSel.value || "__ALL__";
-            const opts = [];
-            if (files.length > 0) {
-              if (files.length > 1) {
-                opts.push(`<option value="__ALL__">Wszystkie (${files.length} pliki · ${pq.total_size_mb} MB)</option>`);
-              }
-              for (const f of files) {
-                opts.push(`<option value="${escapeHtml(f.filename)}">${escapeHtml(f.filename)} (${f.size_mb} MB)</option>`);
-              }
-            } else {
-              opts.push(`<option value="__ALL__">Wszystkie (pobierz z HuggingFace · ~1.5 GB)</option>`);
-              opts.push(`<option value="train-00000-of-00006.parquet">train-00000-of-00006.parquet (Wikipedia PL · ~431 MB)</option>`);
-              opts.push(`<option value="000_00000.parquet">000_00000.parquet (FineWeb2-HQ PL · ~1.1 GB)</option>`);
-            }
-            pqFileSel.innerHTML = opts.join("");
-            if ([...pqFileSel.options].some(o => o.value === prevVal)) {
-              pqFileSel.value = prevVal;
-            }
-            pqFileSel.dataset.sig = sig;
-          }
-          pqFileSel.disabled = !lc.ready || studying;
-        }
-        pqBtn.disabled = !lc.ready || studying;
-        pqBtn.textContent = pq.exists ? `Trenuj z Parquet (${pq.total_size_mb} MB)` : "Pobierz i trenuj z Parquet";
+      const sleeping = sleepInFlight
+        || ["NREM_LIGHT", "NREM_DEEP", "REM_DREAMING"].includes(s.state_mode)
+        || s.active_op === "sleep";
+      const studying = Boolean(s.study && s.study.active)
+        || Boolean(s.unified_training && s.unified_training.active)
+        || s.active_op === "study";
+      const busyOp = studying || sleeping;
+      document.getElementById("sendBtn").disabled = chatBusy || !lc.ready || busyOp;
+      const studyBtnEl = document.getElementById("studyBtn");
+      if (studyBtnEl) studyBtnEl.disabled = !lc.ready || busyOp;
+      const utBtnEl = document.getElementById("utStartBtn");
+      if (utBtnEl) utBtnEl.disabled = !lc.ready || busyOp;
+      const ev30BtnEl = document.getElementById("eval30Btn");
+      if (ev30BtnEl) ev30BtnEl.disabled = eval30InFlight || !lc.ready || busyOp;
+      const sleepBtnEl = document.getElementById("sleepBtn");
+      if (sleepBtnEl) {
+        sleepBtnEl.disabled = busyOp || chatBusy;
+        sleepBtnEl.textContent = sleeping ? "💤 Śpi..." : "Sen";
       }
       document.getElementById("stopStudyBtn").style.display = studying ? "inline-block" : "none";
-      renderPipelineUI(s, studying, lc);
+      renderUnifiedTraining(s, studying);
+      renderEval30(s.eval_30);
 
       // Study live progress
       const sp = document.getElementById("studyProgress");
-      if (studying) {
+      if (studying && s.study) {
         sp.className = "study-progress visible";
-        const isParquet = (s.study.topic || "").includes(".parquet") || (s.study.topic || "").includes("Polski");
-        const isTeacher = (s.study.topic || "").includes("Bielik") || (s.study.topic || "").includes("Dostrajanie dialogów");
         document.getElementById("studyTitle").textContent = s.study.topic || "Trening GPU";
-        document.getElementById("studyStats").textContent = isTeacher
-          ? `${s.study.round}/${s.study.max_rounds} · ${s.study.mastery.toFixed(0)}%`
-          : isParquet
-            ? `Krok ${s.study.round}/${s.study.max_rounds} · ${Number(s.study.facts_learned || 0).toLocaleString("pl-PL")} zdań · ${s.study.mastery.toFixed(1)}%`
-            : `Runda ${s.study.round}/${s.study.max_rounds} · ${s.study.facts_learned} engramów · ${s.study.mastery.toFixed(0)}%`;
-        document.getElementById("studyBar").style.width = Math.min(100, Math.max(4, s.study.mastery)) + "%";
+        document.getElementById("studyStats").textContent = `Faza ${s.study.round}/${s.study.max_rounds} · ${Number(s.study.mastery || 0).toFixed(0)}%`;
+        document.getElementById("studyBar").style.width = Math.min(100, Math.max(4, Number(s.study.mastery || 0))) + "%";
         document.getElementById("studyAction").textContent = s.study.current_action || "Przetwarzam...";
       } else {
         sp.className = "study-progress";
       }
 
-      const tPrevBtn = document.getElementById("teacherPreviewBtn");
-      if (tPrevBtn) tPrevBtn.disabled = savedDial === 0;
       renderTrainingFeed(s, studying);
 
       const creativityPct = Math.max(0, Math.min(100, Number(s.creativity_score ?? 44)));
@@ -1557,6 +1635,7 @@
       renderChat(s);
       renderMemoryTab(s);
       renderDmnThoughts(s);
+      renderBioTelemetry(s);
 
       // Sleep table (Pred Error + SHY Pruned Synapses + Broca Loss + REM)
       const tbody = document.getElementById("sleepTableBody");
@@ -1815,330 +1894,128 @@
       poll();
     }
 
-    async function installSchoolFoundation() {
-      const btn = document.getElementById("schoolBtn");
-      btn.disabled = true;
-      const old = btn.textContent;
-      btn.textContent = "⏳ Wgrywam podstawy i trenuję na GPU...";
-      try {
-        const res = await api("/api/curriculum", { deep_web: false });
-        if (!res.ok) alert(res.error || "Nie udało się wgrać pakietu Szkoła Podstawowa.");
-      } finally {
-        btn.textContent = old;
-        await poll();
-      }
-    }
-
-    async function startSchoolWebCourse() {
-      const res = await api("/api/curriculum", { deep_web: true, max_topics: 12 });
-      if (!res.ok) alert(res.error || "Nie udało się uruchomić kursu szkolnego.");
-      await poll();
-    }
-
-    async function trainPolishParquet() {
-      savedDialoguesPreview = null;
-      trainingFeedCollapsed = false;
-      const stepsSel = document.getElementById("parquetSteps");
-      const fileSel = document.getElementById("parquetFile");
-      const maxSteps = Number(stepsSel ? stepsSel.value : 5000);
-      const pq = (latestState && latestState.parquet_corpus) || {};
-      const filename = (fileSel && fileSel.value) || pq.filename || "__ALL__";
-      const res = await api("/api/train_parquet", { filename, max_steps: maxSteps });
-      if (!res.ok) alert(res.error || "Nie udało się uruchomić nauki z pliku Parquet.");
-      await poll();
-    }
-
-    async function trainLanguageNow() {
-      savedDialoguesPreview = null;
-      trainingFeedCollapsed = false;
-      const btn = document.getElementById("trainLangBtn");
-      if (!btn) return;
-      btn.disabled = true;
-      const old = btn.textContent;
-      btn.textContent = "⏳ Trenuję model językowy na GPU...";
-      try {
-        const res = await api("/api/train_language", { epochs: 180 });
-        if (!res.ok) alert(res.error || "Nie udało się wytrenować języka.");
-      } finally {
-        btn.textContent = old;
-        await poll();
-      }
-    }
-
-    async function startContinuousLearning(minutes = 60) {
-      const res = await api("/api/study/continuous", { duration_minutes: minutes });
-      if (!res.ok) alert(res.error || "Nie udało się uruchomić auto-nauki.");
-      await poll();
-    }
-
-    function setTrainTab(tab) {
-      for (const name of ["pipeline", "teacher", "parquet", "web"]) {
-        const btn = document.getElementById("trTab-" + name);
-        const pane = document.getElementById("trPane-" + name);
-        if (btn) btn.classList.toggle("active", name === tab);
-        if (pane) pane.style.display = name === tab ? "flex" : "none";
-      }
-    }
-
-    const PIPELINE_STORAGE_KEY = "sleeping_brain_pipeline_plan_v2";
-    let lastPipelinePreset = "standard";
-
-    const PIPELINE_PRESETS = {
-      quick: {
-        preset: "Szybki test",
-        parquet: { enabled: true, filename: "__ALL__", max_steps: 2000, target_loss: 2.1, batch_size: 0 },
-        bielik_dialogues: { enabled: true, num_dialogues: 100 },
-        bielik_reasoning: { enabled: true, num_samples: 80 },
-        dialogue_train: { enabled: true, epochs: 45, target_loss: 0.70, freeze_wernicke: true, train_recalled_columns: true, use_verbatim_prompt: true, include_fact_qa: true },
-        knowledge: { enabled: true, include_elementary: true, include_synthesis_course: true, include_curated_facts: true, fetch_wiki_featured: 0, include_bielik_facts: true, turbo_topics: 0 },
-        sleep: { enabled: true, cycles: 1 },
-      },
-      standard: {
-        preset: "Standard",
-        parquet: { enabled: true, filename: "__ALL__", max_steps: 10000, target_loss: 1.50, batch_size: 0 },
-        bielik_dialogues: { enabled: true, num_dialogues: 400 },
-        bielik_reasoning: { enabled: true, num_samples: 200 },
-        dialogue_train: { enabled: true, epochs: 65, target_loss: 0.65, freeze_wernicke: true, train_recalled_columns: true, use_verbatim_prompt: true, include_fact_qa: true },
-        knowledge: { enabled: true, include_elementary: true, include_synthesis_course: true, include_curated_facts: true, fetch_wiki_featured: 30, include_bielik_facts: true, turbo_topics: 0 },
-        sleep: { enabled: true, cycles: 1 },
-      },
-      full: {
-        preset: "Pełny / Nocny",
-        parquet: { enabled: true, filename: "__ALL__", max_steps: 40000, target_loss: 1.35, batch_size: 0 },
-        bielik_dialogues: { enabled: true, num_dialogues: 1000 },
-        bielik_reasoning: { enabled: true, num_samples: 500 },
-        dialogue_train: { enabled: true, epochs: 90, target_loss: 0.55, freeze_wernicke: true, train_recalled_columns: true, use_verbatim_prompt: true, include_fact_qa: true },
-        knowledge: { enabled: true, include_elementary: true, include_synthesis_course: true, include_curated_facts: true, fetch_wiki_featured: 60, include_bielik_facts: true, turbo_topics: 100 },
-        sleep: { enabled: true, cycles: 2 },
-      },
-      llm_pro: {
-        preset: "Tryb LLM-Pro",
-        parquet: { enabled: true, filename: "__ALL__", max_steps: 25000, target_loss: 1.40, batch_size: 0 },
-        bielik_dialogues: { enabled: true, num_dialogues: 800 },
-        bielik_reasoning: { enabled: true, num_samples: 450 },
-        dialogue_train: { enabled: true, epochs: 110, target_loss: 0.45, freeze_wernicke: true, train_recalled_columns: true, use_verbatim_prompt: true, include_fact_qa: true },
-        knowledge: { enabled: true, include_elementary: true, include_synthesis_course: true, include_curated_facts: true, fetch_wiki_featured: 80, include_bielik_facts: true, turbo_topics: 0 },
-        sleep: { enabled: true, cycles: 2 },
-      },
+    const UT_PRESETS = {
+      fast: { parquet_steps: 120, dialogue_epochs: 15, use_bielik: false, phase1_target_loss: 1.25, dialogue_target_loss: 0.80 },
+      standard: { parquet_steps: 4000, dialogue_epochs: 85, use_bielik: true, phase1_target_loss: 1.15, dialogue_target_loss: 0.65 },
+      overnight: { parquet_steps: 12000, dialogue_epochs: 120, use_bielik: true, phase1_target_loss: 1.05, dialogue_target_loss: 0.55 },
     };
+    let activeUtPreset = "standard";
 
-    function writePipelinePlanToUI(plan) {
-      if (!plan) return;
-      if (plan.preset) lastPipelinePreset = plan.preset;
-      const pq = plan.parquet || {};
-      const bd = plan.bielik_dialogues || {};
-      const br = plan.bielik_reasoning || {};
-      const dt = plan.dialogue_train || {};
-      const kn = plan.knowledge || {};
-      const sl = plan.sleep || {};
-      const setVal = (id, v) => { const el = document.getElementById(id); if (el && v !== undefined && v !== null) el.value = String(v); };
-      const setChk = (id, v) => { const el = document.getElementById(id); if (el && v !== undefined) el.checked = Boolean(v); };
-      setChk("pp_pq_en", pq.enabled);
-      setVal("pp_pq_file", pq.filename || "__ALL__");
-      setVal("pp_pq_steps", pq.max_steps);
-      setVal("pp_pq_loss", pq.target_loss);
-      setVal("pp_pq_bs", pq.batch_size || 0);
-      setChk("pp_bd_en", bd.enabled);
-      setVal("pp_bd_num", bd.num_dialogues);
-      setChk("pp_br_en", br.enabled);
-      setVal("pp_br_num", br.num_samples);
-      setChk("pp_dt_en", dt.enabled);
-      setVal("pp_dt_ep", dt.epochs);
-      setVal("pp_dt_loss", dt.target_loss);
-      setChk("pp_dt_freeze", dt.freeze_wernicke);
-      setChk("pp_dt_recall", dt.train_recalled_columns);
-      setChk("pp_dt_verbatim", dt.use_verbatim_prompt !== undefined ? dt.use_verbatim_prompt : true);
-      setChk("pp_dt_factqa", dt.include_fact_qa !== undefined ? dt.include_fact_qa : true);
-      setChk("pp_kn_en", kn.enabled);
-      setChk("pp_kn_elem", kn.include_elementary);
-      setChk("pp_kn_course", kn.include_synthesis_course !== undefined ? kn.include_synthesis_course : true);
-      setChk("pp_kn_curated", kn.include_curated_facts !== undefined ? kn.include_curated_facts : true);
-      setVal("pp_kn_wiki_feat", kn.fetch_wiki_featured !== undefined ? kn.fetch_wiki_featured : 30);
-      setChk("pp_kn_facts", kn.include_bielik_facts);
-      setVal("pp_kn_turbo", kn.turbo_topics);
-      setChk("pp_sl_en", sl.enabled);
-      setVal("pp_sl_cyc", sl.cycles);
+    function selectUtPreset(key) {
+      const p = UT_PRESETS[key] || UT_PRESETS.standard;
+      activeUtPreset = UT_PRESETS[key] ? key : "standard";
+      const stEl = document.getElementById("utParquetSteps");
+      const epEl = document.getElementById("utDialogueEpochs");
+      const bkEl = document.getElementById("utUseBielik");
+      const stLbl = document.getElementById("utParquetStepsLbl");
+      const epLbl = document.getElementById("utDialogueEpochsLbl");
+      if (stEl) stEl.value = String(p.parquet_steps);
+      if (epEl) epEl.value = String(p.dialogue_epochs);
+      if (bkEl) bkEl.checked = Boolean(p.use_bielik);
+      if (stLbl) stLbl.textContent = `Kroki Fazy 1 (Parquet, cel ≤ ${p.phase1_target_loss.toFixed(2)})`;
+      if (epLbl) epLbl.textContent = `Max epok Faz 2–4 (cel ≤ ${p.dialogue_target_loss.toFixed(2)})`;
+      for (const k of Object.keys(UT_PRESETS)) {
+        const b = document.getElementById(`utPreset-${k}`);
+        if (b) b.classList.toggle("active", k === activeUtPreset);
+      }
     }
 
-    function readPipelinePlanFromUI() {
-      const getVal = (id, dflt) => { const el = document.getElementById(id); return el ? el.value : dflt; };
-      const getNum = (id, dflt) => { const v = Number(getVal(id, dflt)); return Number.isFinite(v) ? v : dflt; };
-      const getChk = (id, dflt) => { const el = document.getElementById(id); return el ? Boolean(el.checked) : dflt; };
-      const bsRaw = getNum("pp_pq_bs", 0);
-      return {
-        preset: lastPipelinePreset || "custom",
-        parquet: {
-          enabled: getChk("pp_pq_en", true),
-          filename: String(getVal("pp_pq_file", "__ALL__") || "__ALL__"),
-          max_steps: Math.max(1, Math.round(getNum("pp_pq_steps", 10000))),
-          target_loss: Math.max(0.05, getNum("pp_pq_loss", 1.50)),
-          batch_size: bsRaw > 0 ? Math.round(bsRaw) : null,
-        },
-        bielik_dialogues: {
-          enabled: getChk("pp_bd_en", true),
-          num_dialogues: Math.max(0, Math.round(getNum("pp_bd_num", 400))),
-        },
-        bielik_reasoning: {
-          enabled: getChk("pp_br_en", true),
-          num_samples: Math.max(0, Math.round(getNum("pp_br_num", 200))),
-        },
-        dialogue_train: {
-          enabled: getChk("pp_dt_en", true),
-          epochs: Math.max(1, Math.round(getNum("pp_dt_ep", 65))),
-          target_loss: Math.max(0.01, getNum("pp_dt_loss", 0.65)),
-          freeze_wernicke: getChk("pp_dt_freeze", true),
-          train_recalled_columns: getChk("pp_dt_recall", true),
-          use_verbatim_prompt: getChk("pp_dt_verbatim", true),
-          include_fact_qa: getChk("pp_dt_factqa", true),
-        },
-        knowledge: {
-          enabled: getChk("pp_kn_en", true),
-          include_elementary: getChk("pp_kn_elem", true),
-          include_synthesis_course: getChk("pp_kn_course", true),
-          include_curated_facts: getChk("pp_kn_curated", true),
-          fetch_wiki_featured: Math.max(0, Math.min(250, Math.round(getNum("pp_kn_wiki_feat", 30)))),
-          include_bielik_facts: getChk("pp_kn_facts", true),
-          turbo_topics: Math.max(0, Math.round(getNum("pp_kn_turbo", 0))),
-        },
-        sleep: {
-          enabled: getChk("pp_sl_en", true),
-          cycles: Math.max(1, Math.round(getNum("pp_sl_cyc", 1))),
-        },
-      };
-    }
-
-    function savePipelinePlanToStorage() {
-      try {
-        localStorage.setItem(PIPELINE_STORAGE_KEY, JSON.stringify(readPipelinePlanFromUI()));
-      } catch (_) {}
-    }
-
-    function loadPipelinePlanFromStorage() {
-      try {
-        const raw = localStorage.getItem(PIPELINE_STORAGE_KEY);
-        if (raw) {
-          writePipelinePlanToUI(JSON.parse(raw));
-        }
-      } catch (_) {}
-    }
-
-    function applyPipelinePreset(key) {
-      const p = PIPELINE_PRESETS[key];
-      if (!p) return;
-      writePipelinePlanToUI(p);
-      savePipelinePlanToStorage();
-    }
-
-    async function startTrainingPipeline() {
-      savedDialoguesPreview = null;
+    async function startUnifiedTraining() {
       trainingFeedCollapsed = false;
-      const plan = readPipelinePlanFromUI();
-      savePipelinePlanToStorage();
-      const res = await api("/api/train_pipeline", { plan });
-      if (!res.ok) {
-        alert(res.error || "Nie udało się uruchomić Auto-Treningu.");
-      }
-      await poll();
+      const p = UT_PRESETS[activeUtPreset] || UT_PRESETS.standard;
+      const mode = document.getElementById("utModeSel")?.value || "full";
+      const parquetSteps = Math.max(8, Number(document.getElementById("utParquetSteps")?.value || p.parquet_steps));
+      const dialogueEpochs = Math.max(2, Number(document.getElementById("utDialogueEpochs")?.value || p.dialogue_epochs));
+      const useBielik = Boolean(document.getElementById("utUseBielik")?.checked);
+      const runSleep = Boolean(document.getElementById("utSleepAfter")?.checked ?? true);
+      const res = await api("/api/unified_training", {
+        mode,
+        preset: activeUtPreset,
+        parquet_steps: parquetSteps,
+        dialogue_epochs: dialogueEpochs,
+        use_bielik: useBielik,
+        phase1_target_loss: p.phase1_target_loss,
+        dialogue_target_loss: p.dialogue_target_loss,
+        run_sleep_after_phase: runSleep,
+      });
+      if (!res.ok) alert(res.error || "Nie udało się uruchomić Zunifikowanego Programu Uczenia.");
+      await poll(true);
     }
 
-    function renderPipelineUI(s, studying, lc) {
-      const infoEl = document.getElementById("pipeModelInfo");
-      if (infoEl && lc) {
-        const mode = String(lc.broca_ffn_mode || "moe").toUpperCase();
-        const totB = Number(lc.broca_params || 0);
-        const actB = Number(lc.broca_active_params || totB);
-        const fmtP = (n) => n >= 1e9 ? `${(n / 1e9).toFixed(2)}B` : `${(n / 1e6).toFixed(1)}M`;
-        const gpu = s.gpu || {};
-        const vramTxt = gpu.cuda_available
-          ? `VRAM: ${gpu.vram_allocated_mb}/${gpu.vram_total_mb} MB`
-          : "CPU";
-        const peer = lc.peer_stats || {};
-        const peerTxt = mode === "PEER" && peer.ram_bank_mb
-          ? ` · RAM bank: ${Number(peer.ram_bank_mb).toFixed(0)} MB · Hit: ${Number(peer.hit_rate_pct || 0).toFixed(1)}%`
-          : "";
-        const vbReady = Boolean(lc.broca_verbatim_ready);
-        const vbTxt = vbReady
-          ? `<span style="color:var(--green)">Kontekst dosłowny: AKTYWNY</span>`
-          : `<span style="color:var(--amber)">Kontekst dosłowny: tylko Z* (wytrenuj LLM-Pro)</span>`;
-        const factsCnt = Number(s.fact_knowledge_count || 0);
-        infoEl.innerHTML =
-          `<span>🧬 Tryb Broca: <strong>${escapeHtml(mode)}</strong> (${fmtP(totB)} total / ${fmtP(actB)} aktywnych) · ${vbTxt}</span>` +
-          `<span class="sub">Fakty: ${factsCnt} · ${escapeHtml(vramTxt)}${escapeHtml(peerTxt)}</span>`;
+    async function runEval30UI() {
+      if (eval30InFlight) return;
+      eval30InFlight = true;
+      const btn = document.getElementById("eval30Btn");
+      if (btn) { btn.disabled = true; btn.textContent = "⏳ Test 30 zadań..."; }
+      try {
+        const res = await api("/api/eval_30", {});
+        if (!res.ok) alert(res.error || "Błąd uruchamiania testu 30 zadań.");
+      } finally {
+        eval30InFlight = false;
+        if (btn) { btn.textContent = "🧪 Test 30 zadań"; }
+        await poll(true);
       }
+    }
 
-      const ppFileSel = document.getElementById("pp_pq_file");
-      const pq = s.parquet_corpus || {};
-      const files = Array.isArray(pq.files) ? pq.files : [];
-      if (ppFileSel) {
-        const sig = files.length > 0 ? files.map(f => `${f.filename}:${f.size_mb}`).join("|") : "__EMPTY__";
-        if (ppFileSel.dataset.sig !== sig) {
-          const prevVal = ppFileSel.value || "__ALL__";
-          const opts = [];
-          if (files.length > 0) {
-            if (files.length > 1) {
-              opts.push(`<option value="__ALL__">Wszystkie (${files.length} pliki · ${pq.total_size_mb} MB)</option>`);
-            }
-            for (const f of files) {
-              opts.push(`<option value="${escapeHtml(f.filename)}">${escapeHtml(f.filename)} (${f.size_mb} MB)</option>`);
-            }
-          } else {
-            opts.push(`<option value="__ALL__">Wszystkie (pobierz z HuggingFace)</option>`);
-            opts.push(`<option value="train-00000-of-00006.parquet">train-00000-of-00006.parquet (Wikipedia PL)</option>`);
-            opts.push(`<option value="000_00000.parquet">000_00000.parquet (FineWeb2-HQ PL)</option>`);
-          }
-          ppFileSel.innerHTML = opts.join("");
-          if ([...ppFileSel.options].some(o => o.value === prevVal)) {
-            ppFileSel.value = prevVal;
-          }
-          ppFileSel.dataset.sig = sig;
-        }
+    function renderUnifiedTraining(s, studying) {
+      const ut = s?.unified_training;
+      if (!ut) return;
+      const badge = document.getElementById("utStatusBadge");
+      if (badge) {
+        badge.className = `bio-pill ${ut.active ? "pill-warn" : (ut.overall_pct >= 100 ? "pill-ok" : "pill-info")}`;
+        badge.textContent = ut.active ? `W TOKU ${Number(ut.overall_pct || 0).toFixed(0)}%` : (ut.status_text || "GOTOWY");
       }
-
-      const startBtn = document.getElementById("pipeStartBtn");
-      const stopBtn = document.getElementById("pipeStopBtn");
-      if (startBtn) startBtn.disabled = !lc.ready || studying;
-      if (stopBtn) stopBtn.disabled = !studying;
-
-      const tracker = document.getElementById("pipelineTracker");
-      const ps = s.pipeline_state || (s.study && s.study.pipeline) || null;
-      if (!tracker || !ps || !Array.isArray(ps.stages) || ps.stages.length === 0) {
-        if (tracker) tracker.className = "pipe-tracker";
-        return;
-      }
-      tracker.className = "pipe-tracker visible";
-      const pct = Math.max(0, Math.min(100, Number(ps.overall_pct || 0)));
-      const elSec = Number(ps.elapsed_sec || 0).toFixed(1);
-      const titleEl = document.getElementById("pipeTrackerTitle");
-      const metaEl = document.getElementById("pipeTrackerMeta");
-      const barEl = document.getElementById("pipeOverallBar");
-      const listEl = document.getElementById("pipeStagesList");
-      if (titleEl) titleEl.textContent = ps.active ? `🚀 Auto-Trening (${ps.preset || "custom"}) — trwa...` : `🚀 Auto-Trening (${ps.preset || "custom"})`;
-      if (metaEl) metaEl.textContent = `${pct.toFixed(1)}% · ${elSec}s`;
-      if (barEl) barEl.style.width = `${Math.max(2, pct)}%`;
-
-      const statusIcons = {
-        pending: "⏳ czeka",
-        running: "🔄 trwa",
-        done: "✅ gotowe",
-        stopped: "⏹ zatrzymano",
-        skipped: "⏭ pominięto",
-        error: "❌ błąd",
-      };
-      if (listEl) {
-        listEl.innerHTML = ps.stages.map(st => {
-          const stKey = st.status || "pending";
-          const stLbl = statusIcons[stKey] || stKey;
-          const sumTxt = st.summary ? ` · ${st.summary}` : "";
-          return `
-            <div class="pipe-step-row">
-              <span>${escapeHtml(st.label || st.key)}</span>
-              <span class="pipe-status-${escapeHtml(stKey)}">${escapeHtml(stLbl)}${escapeHtml(sumTxt)}</span>
-            </div>`;
+      const grid = document.getElementById("utPhasesGrid");
+      if (grid && Array.isArray(ut.phases)) {
+        const stLabels = { pending: "Oczekuje", running: "Trwa...", done: "Gotowe ✓", stopped: "Zatrzymano" };
+        grid.innerHTML = ut.phases.map(p => {
+          const st = p.status || "pending";
+          return `<div class="ut-phase-card ${escapeHtml(st)}">
+            <strong>Faza ${p.phase} (${escapeHtml(p.stage)})</strong>
+            <span class="sub">${escapeHtml(p.summary || stLabels[st] || st)}</span>
+          </div>`;
         }).join("");
       }
+      const probesBox = document.getElementById("utProbesBox");
+      const probes = Array.isArray(ut.live_probes) ? ut.live_probes : [];
+      if (probesBox) {
+        if (!probes.length) {
+          probesBox.style.display = "none";
+        } else {
+          probesBox.style.display = "flex";
+          probesBox.innerHTML = `<strong>🔍 Próbki kontrolne na żywo ([MYŚL] → [ODP])</strong>` + probes.slice(-3).map(pr => {
+            const th = pr.thought ? `<div style="color:#d8b4fe"><strong>[MYŚL]:</strong> ${escapeHtml(pr.thought)}</div>` : "";
+            return `<div style="border-top:1px solid #1e293b;padding-top:4px">
+              <div class="sub">Faza ${pr.phase} (${escapeHtml(pr.stage)}) · Pytanie: ${escapeHtml(pr.prompt || "")}</div>
+              ${th}
+              <div style="color:#d1fae5"><strong>[ODP]:</strong> ${escapeHtml(pr.reply || "(brak)")}</div>
+            </div>`;
+          }).join("");
+        }
+      }
     }
 
-    loadPipelinePlanFromStorage();
+    function renderEval30(ev) {
+      const box = document.getElementById("eval30Box");
+      if (!box) return;
+      if (!ev || !ev.by_group) {
+        box.style.display = "none";
+        return;
+      }
+      const g = ev.by_group;
+      box.style.display = "flex";
+      box.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px">
+          <strong>🧪 Wynik testu 30 rozłącznych zadań: ${ev.total_passed}/${ev.total_tasks} (${ev.score_pct}%)</strong>
+          <span class="sub">${ev.duration_s}s</span>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:10px;font-size:11.5px">
+          <span>Dialog: <strong>${g.dialogue.passed}/${g.dialogue.total}</strong></span>
+          <span>Myślenie: <strong>${g.reasoning.passed}/${g.reasoning.total}</strong></span>
+          <span>Zadania: <strong>${g.tasks.passed}/${g.tasks.total}</strong></span>
+          <span>OOD „nie wiem”: <strong>${g.ood.passed}/${g.ood.total}</strong></span>
+        </div>`;
+    }
 
     function setAuxTab(tab) {
       for (const name of ["sleep", "log"]) {
@@ -2157,33 +2034,24 @@
       const toggleBtn = document.getElementById("trainingFeedToggleBtn");
       if (!wrap || !box) return;
 
-      const liveItems = Array.isArray(s.training_dialogue_feed) ? s.training_dialogue_feed : [];
-      const maxLiveId = liveItems.length > 0 ? Number(liveItems[liveItems.length - 1].id || 0) : 0;
+      const items = Array.isArray(s.training_dialogue_feed) ? s.training_dialogue_feed : [];
+      const maxLiveId = items.length > 0 ? Number(items[items.length - 1].id || 0) : 0;
       if (maxLiveId > lastLiveFeedSeq) {
         lastLiveFeedSeq = maxLiveId;
-        savedDialoguesPreview = null;
       }
-      const usingSaved = Boolean(savedDialoguesPreview && savedDialoguesPreview.length > 0);
-      const items = usingSaved ? savedDialoguesPreview : liveItems;
-      const pipeActive = Boolean(s.pipeline_state && s.pipeline_state.active);
-      const isLangTraining = studying && (
-        pipeActive ||
-        (s.study.topic || "").includes("Bielik") ||
-        (s.study.topic || "").includes("Polski") ||
-        (s.study.topic || "").includes(".parquet") ||
-        (s.study.topic || "").includes("dialog")
-      );
+      const utActive = Boolean(s.unified_training && s.unified_training.active);
+      const isLangTraining = studying || utActive;
 
       if (!items.length && !isLangTraining) {
         wrap.className = "train-feed-wrap";
         return;
       }
       wrap.className = "train-feed-wrap visible";
-      if (liveBadge) liveBadge.style.display = (isLangTraining && !usingSaved) ? "inline-block" : "none";
+      if (liveBadge) liveBadge.style.display = isLangTraining ? "inline-block" : "none";
       if (cntEl) {
         cntEl.textContent = items.length > 0
-          ? `(${items.length} ${usingSaved ? "zapisanych" : "wymian"})`
-          : "(czekam na pierwszą wymianę...)";
+          ? `(${items.length} wymian)`
+          : "(czekam na pierwszą próbkę...)";
       }
       if (toggleBtn) toggleBtn.textContent = trainingFeedCollapsed ? "Rozwiń" : "Zwiń";
       box.className = trainingFeedCollapsed ? "train-feed-box collapsed" : "train-feed-box";
@@ -2229,7 +2097,6 @@
     }
 
     async function clearTrainingFeed() {
-      savedDialoguesPreview = null;
       lastTrainingFeedHash = "";
       await api("/api/training_feed/clear", {});
       await poll();
@@ -2302,87 +2169,6 @@
       }
     }
 
-    async function startConceptCourse() {
-      savedDialoguesPreview = null;
-      trainingFeedCollapsed = false;
-      const res = await api("/api/study/course", {});
-      if (!res.ok) alert(res.error || "Nie udało się uruchomić Kursu Wiedzy i Łączenia Pojęć.");
-      await poll();
-    }
-
-    async function startFactKnowledgeStudy() {
-      savedDialoguesPreview = null;
-      trainingFeedCollapsed = false;
-      const res = await api("/api/study/facts", { fetch_wiki_featured: 60, train_epochs: 35 });
-      if (!res.ok) alert(res.error || "Nie udało się uruchomić Bazy Faktów.");
-      await poll();
-    }
-
-    async function loadSavedTeacherDialogues() {
-      const res = await api("/api/teacher_dialogues?limit=80");
-      if (!res.ok) {
-        alert(res.error || "Nie udało się wczytać zapisanych dialogów.");
-        return;
-      }
-      const list = Array.isArray(res.dialogues) ? res.dialogues : [];
-      if (!list.length) {
-        alert("Brak zapisanych dialogów od Bielika.");
-        return;
-      }
-      const total = Number(res.total || list.length);
-      const offset = Math.max(0, total - list.length);
-      savedDialoguesPreview = list.map((d, i) => ({
-        id: -(i + 1),
-        t: "zapisany",
-        tag: `Zapisany dialog Bielika #${offset + i + 1}/${total}`,
-        prompt_role: "Pytanie",
-        prompt: d.q || "",
-        teacher_role: "Bielik (Nauczyciel)",
-        teacher_reply: d.a || "",
-        brain_role: "",
-        brain_reply: "",
-      }));
-      trainingFeedCollapsed = false;
-      lastTrainingFeedHash = "";
-      if (latestState) renderTrainingFeed(latestState, Boolean(latestState.study && latestState.study.active));
-      const box = document.getElementById("trainingFeedBox");
-      if (box) box.scrollTop = box.scrollHeight;
-    }
-
-    async function startBielikTeacher(skipGen = false) {
-      savedDialoguesPreview = null;
-      trainingFeedCollapsed = false;
-      const sel = document.getElementById("teacherDialoguesCount");
-      const numDialogues = Number(sel ? sel.value : 100);
-      const res = await api("/api/train_teacher", {
-        num_dialogues: numDialogues,
-        train_epochs: 160,
-        skip_generation: Boolean(skipGen),
-      });
-      if (!res.ok) alert(res.error || "Nie udało się uruchomić nauki z Bielikiem.");
-      await poll();
-    }
-
-    async function startBielikReasoning(skipGen = false) {
-      savedDialoguesPreview = null;
-      trainingFeedCollapsed = false;
-      const sel = document.getElementById("reasoningSamplesCount");
-      const numSamples = Number(sel ? sel.value : 90);
-      const res = await api("/api/train_reasoning_bielik", {
-        num_samples: numSamples,
-        train_epochs: 160,
-        skip_generation: Boolean(skipGen),
-      });
-      if (!res.ok) alert(res.error || "Nie udało się uruchomić treningu rozumowania z Bielikiem.");
-      await poll();
-    }
-
-    async function startTurboLearn(topics = 200) {
-      const res = await api("/api/study/turbo", { topics_count: topics });
-      if (!res.ok) alert(res.error || "Nie udało się uruchomić turbo-nauki.");
-      await poll();
-    }
-
     async function sendChat() {
       const inp = document.getElementById("chatInput");
       const msg = inp.value.trim();
@@ -2444,16 +2230,26 @@
     }
 
     async function triggerSleep() {
+      if (sleepInFlight) return;
+      sleepInFlight = true;
       const btn = document.getElementById("sleepBtn");
-      btn.disabled = true;
-      btn.textContent = "💤 Śpi i konsoliduje na GPU...";
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "💤 Śpi...";
+      }
+      if (latestState) renderUI(latestState);
       try {
         const res = await api("/api/sleep", {});
         if (!res.ok) alert(res.error || "Nie można teraz uśpić mózgu.");
+      } catch (e) {
+        alert(e?.message || "Błąd połączenia podczas snu mózgu.");
       } finally {
-        btn.disabled = false;
-        btn.textContent = "🌙 Połącz informacje (Sen NREM+REM)";
-        await poll();
+        sleepInFlight = false;
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "Sen";
+        }
+        await poll(true);
       }
     }
 
@@ -2501,6 +2297,235 @@
       const res = await api("/api/living/stimulate", { steps: 5, force_grow: forceGrow });
       if (!res.ok) alert(res.error || "Błąd stymulacji Living Brain.");
       poll();
+    }
+
+    function renderBioTelemetry(s) {
+      const bt = s?.bio_telemetry || {};
+      const chem = bt?.chemistry || {};
+      const bg = bt?.basal_ganglia || {};
+      const aud = bt?.auditory_loop || {};
+      const ca3 = bt?.hippocampus_circuit || {};
+      const ec = bt?.error_clock || {};
+      const pager = bt?.pager || {};
+      const tp = bt?.training_throughput || {};
+      const pv = bt?.profile_validation || {};
+
+      const setText = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = val; };
+      const setBar = (id, pct) => {
+        const el = document.getElementById(id);
+        if (el) el.style.width = `${Math.max(0, Math.min(100, Number(pct) || 0)).toFixed(1)}%`;
+      };
+
+      const fe = Number(bt?.free_energy_ema ?? 0);
+      setText("bioFeBadge", `FE: ${fe.toFixed(3)}`);
+
+      // 4-channel Neuromodulation + CA1 novelty + sleep pressure
+      const da = Number(chem?.DA ?? 0.5);
+      const ach = Number(chem?.ACh ?? 0.55);
+      const ne = Number(chem?.NE ?? 0.35);
+      const ht = Number(chem?.["5-HT"] ?? 0.40);
+      const nov = Number(chem?.ca1_novelty ?? 0.0);
+      const slp = Number(chem?.sleep_pressure ?? 0.0);
+      setText("chemDaVal", da.toFixed(2)); setBar("chemDaBar", ((da + 0.5) / 2.5) * 100);
+      setText("chemAchVal", ach.toFixed(2)); setBar("chemAchBar", ach * 100);
+      setText("chemNeVal", ne.toFixed(2)); setBar("chemNeBar", (ne / 2.5) * 100);
+      setText("chemHtVal", ht.toFixed(2)); setBar("chemHtBar", ht * 100);
+      setText("chemNovVal", nov.toFixed(2)); setBar("chemNovBar", nov * 100);
+      setText("chemSleepVal", `${Math.round(slp * 100)}%`); setBar("chemSleepBar", slp * 100);
+
+      // AdLIF layers table (L1, L2, PFC, DG)
+      const lbBody = document.getElementById("bioLayersBody");
+      if (lbBody) {
+        const fr = bt?.firing_rate || {};
+        const sp = bt?.sparsity_pct || {};
+        const ei = bt?.ei_balance || {};
+        const al = bt?.alarms || {};
+        const rows = [["l1", "L1"], ["l2", "L2"], ["pfc", "PFC"], ["dg", "DG"]].map(([k, lbl]) => {
+          const rateVal = Number(fr?.[k] ?? 0).toFixed(4);
+          const spVal = Number(sp?.[k] ?? 0).toFixed(2);
+          const eiVal = k === "dg" ? "—" : Number(ei?.[k] ?? 1.0).toFixed(2);
+          const alarm = String(al?.[k] || "OK");
+          const cls = alarm === "OK" ? "pill-ok" : "pill-err";
+          return `<tr><td><strong>${lbl}</strong></td><td>${rateVal}</td><td>${spVal}%</td><td>${eiVal}</td><td><span class="bio-pill ${cls}">${escapeHtml(alarm)}</span></td></tr>`;
+        });
+        lbBody.innerHTML = rows.join("");
+      }
+
+      // Basal Ganglia & Auditory Loop
+      const actName = String(bg?.action_name || bg?.action || "—");
+      setText("bioBgAction", actName);
+      setText("bioBgD1", Number(bg?.d1_go ?? bg?.go_score ?? 0).toFixed(2));
+      setText("bioBgD2", Number(bg?.d2_nogo ?? bg?.nogo_score ?? 0).toFixed(2));
+      const dc = bg?.decision_counts || {};
+      setText("bioBgCounts", `S:${dc?.SPEAK ?? 0}/T:${dc?.THINK ?? 0}/N:${dc?.SILENCE ?? 0}`);
+
+      const audPe = Number(aud?.auditory_pe ?? 0).toFixed(2);
+      const audRep = Number(aud?.repetition_ratio ?? 0).toFixed(2);
+      setText("bioAudVal", `PE ${audPe} · rep ${audRep}`);
+      const audB = document.getElementById("bioAudBadge");
+      if (audB) {
+        const corr = Boolean(aud?.needs_correction);
+        audB.className = `bio-pill ${corr ? "pill-warn" : "pill-ok"}`;
+        audB.textContent = corr ? "KOREKTA" : "OK";
+      }
+
+      // Hippocampus CA3 sparse circuit + SHY stats
+      const ca3Ep = Number(ca3?.episodes ?? 0);
+      const ca3Mb = Number(ca3?.memory_mb ?? 0).toFixed(2);
+      setText("bioCa3Val", `${ca3Ep} ep · ${ca3Mb} MB`);
+      setText("bioDgSparsity", `${Number(ca3?.dg_sparsity_pct ?? bt?.sparsity_pct?.dg ?? 0.1).toFixed(2)}%`);
+      const shyPruned = Math.max(0, Number(bt?.total_synapses_pruned ?? 0));
+      const shyRewired = Math.max(0, Number(bt?.total_synapses_rewired ?? 0));
+      setText("bioShyVal", `${shyPruned.toLocaleString("pl-PL")} przyciętych · +${shyRewired.toLocaleString("pl-PL")} przełącz.`);
+
+      // NeuroScale-5080 Resource Watchdog
+      const peakVram = Number(bt?.peak_vram_gb ?? 0);
+      const peakRam = Number(bt?.peak_ram_gb ?? 0);
+      const pinGb = Number(pager?.pinned_gb ?? 0);
+      setText("nsVramVal", `${peakVram.toFixed(2)}/14G`); setBar("nsVramBar", (peakVram / 14.0) * 100);
+      setText("nsRamVal", `${peakRam.toFixed(2)}/16G`); setBar("nsRamBar", (peakRam / 16.0) * 100);
+      setText("nsPinVal", `${pinGb.toFixed(2)}/10.5G`); setBar("nsPinBar", (pinGb / 10.5) * 100);
+      const limB = document.getElementById("nsLimitBadge");
+      if (limB) {
+        const ok = bt?.within_hard_limits !== false;
+        limB.className = `bio-pill ${ok ? "pill-ok" : "pill-err"}`;
+        limB.textContent = ok ? "LIMITY OK" : "PRZEKROCZONO";
+      }
+
+      // Live VRAM breakdown (Broca / Wernicke / Kora / Hipokamp / Inne / Reserved)
+      const vb = bt?.vram_breakdown || {};
+      const vbBroca = Number(vb.broca_mb || 0);
+      const vbWern = Number(vb.wernicke_mb || 0);
+      const vbCort = Number(vb.cortex_living_mb || 0);
+      const vbHip = Number(vb.hippocampus_mb || 0);
+      const vbOther = Number(vb.other_mb || 0);
+      const vbAlloc = Number(vb.allocated_mb || 0);
+      const vbRes = Number(vb.reserved_mb || 0);
+      const vbOvh = Number(vb.cuda_overhead_mb || 0);
+      setText("vramBrocaMb", `${vbBroca.toFixed(0)} MB`);
+      setText("vramWernickeMb", `${vbWern.toFixed(0)} MB`);
+      setText("vramCortexMb", `${vbCort.toFixed(0)} MB`);
+      setText("vramHippoMb", `${vbHip.toFixed(1)} MB`);
+      setText("vramOtherMb", `${vbOther.toFixed(1)} MB`);
+      setText("vramReservedMb", `${vbRes.toFixed(0)} MB`);
+      setText("vramBreakdownTotal", `Alloc ${(vbAlloc / 1024).toFixed(2)} GB · Res ${(vbRes / 1024).toFixed(2)} GB`);
+      const denom = Math.max(1, vbRes, vbBroca + vbWern + vbCort + vbHip + vbOther + vbOvh);
+      setBar("vramSegBroca", (vbBroca / denom) * 100);
+      setBar("vramSegWernicke", (vbWern / denom) * 100);
+      setBar("vramSegCortex", (vbCort / denom) * 100);
+      setBar("vramSegHippo", (vbHip / denom) * 100);
+      setBar("vramSegOther", (vbOther / denom) * 100);
+      setBar("vramSegOverhead", (vbOvh / denom) * 100);
+
+      // Latency, ErrorGatedClock, Synapses, Broca FFN, Training Throughput
+      setText("nsTickMs", `${Number(bt?.ms_per_tick ?? 0).toFixed(2)} ms/tick`);
+      const cCounts = ec?.counts || {};
+      const cgCount = Array.isArray(ec?.cuda_graphs) ? ec.cuda_graphs.length : 0;
+      setText("nsClockMode", `${ec?.last_mode || "Graph_Full"}${cgCount > 0 ? ` · CG(${cgCount})` : ""}`);
+      setText("nsClockDist", `L1:${cCounts?.Graph_L1_Only ?? 0}/L2:${cCounts?.Graph_L1_L2 ?? 0}/F:${cCounts?.Graph_Full ?? 0}`);
+      setText("nsSynMode", String(bt?.synapse_storage_mode || "FP8"));
+      setText("nsBrocaFfn", String(bt?.broca_ffn_mode || s?.language_cortex?.broca_ffn_mode || "moe").toUpperCase());
+      setText("nsPeerInfo", `hit ${Number(pager?.hit_rate_pct ?? 0).toFixed(1)}% · ${Number(pager?.ram_bank_mb ?? 0).toFixed(1)} MB`);
+
+      const sps = Number(tp?.samples_per_sec ?? 0);
+      const bps = Number(tp?.bytes_per_sec ?? 0);
+      setText("nsTrainTp", sps > 0 ? `${sps.toFixed(1)} samp/s · ${(bps / 1024).toFixed(1)} KB/s · Pack:${tp?.sequence_packing ? "WŁ" : "WYŁ"}` : "oczekuje");
+
+      // Runtime toggle buttons
+      const egcOn = Boolean(ec?.enabled);
+      const egcBtn = document.getElementById("btnToggleEgc");
+      if (egcBtn) {
+        egcBtn.className = `ns-toggle-btn ${egcOn ? "on" : ""}`;
+        egcBtn.textContent = `ErrorGatedClock: ${egcOn ? "WŁ" : "WYŁ"}`;
+        egcBtn.dataset.on = egcOn ? "1" : "0";
+      }
+      const int4On = Boolean(bt?.use_int4_synapses);
+      const int4Btn = document.getElementById("btnToggleInt4");
+      if (int4Btn) {
+        int4Btn.className = `ns-toggle-btn ${int4On ? "on" : ""}`;
+        int4Btn.textContent = `SWBSR+NVFP4: ${int4On ? "WŁ" : "WYŁ"}`;
+        int4Btn.dataset.on = int4On ? "1" : "0";
+      }
+      const profSel = document.getElementById("nsProfileSel");
+      const rawProf = String(bt?.neuroscale_profile || "PROFILE_COMPACT").replace(/^PROFILE_/, "");
+      if (profSel && document.activeElement !== profSel && [...profSel.options].some(o => o.value === rawProf)) {
+        profSel.value = rawProf;
+      }
+      const pvB = document.getElementById("nsProfValBadge");
+      if (pvB) {
+        const ok = pv?.valid !== false;
+        pvB.className = `bio-pill ${ok ? "pill-ok" : "pill-warn"}`;
+        pvB.textContent = ok ? `HW OK (${pv?.profile_max_vram_gb ?? 4.5}G)` : "HW LIMIT";
+      }
+
+      // Developmental Stages (2y -> 5y -> 8y -> 12y)
+      const curStage = String(bt?.brain_age_stage || "5y");
+      setText("devStageBadge", `Etap: ${curStage}`);
+      const gates = bt?.stage_gates || {};
+      const grid = document.getElementById("devStageGrid");
+      if (grid) {
+        grid.innerHTML = ["2y", "5y", "8y", "12y"].map(st => {
+          const g = gates?.[st];
+          const isCur = st === curStage;
+          if (!g) {
+            return `<div class="stage-tile ${isCur ? "active-stage" : ""}"><strong>${st}</strong><span class="sub">Nieprzebadany</span></div>`;
+          }
+          const sc = Number(g?.score ?? 0).toFixed(1);
+          const coreOk = Boolean(g?.core_passed);
+          const fullOk = Boolean(g?.passed);
+          const bStat = String(g?.broca_status || "broca_skipped");
+          const cls = fullOk ? "pill-ok" : (coreOk ? "pill-warn" : "pill-err");
+          const lbl = fullOk ? "ZALICZONY" : (coreOk ? "RDZEŃ OK" : "W TOKU");
+          return `<div class="stage-tile ${isCur ? "active-stage" : ""}">
+            <div style="display:flex;justify-content:space-between;align-items:center">
+              <strong>${st}</strong><span class="bio-pill ${cls}">${lbl}</span>
+            </div>
+            <div>Wynik: <strong>${sc}%</strong></div>
+            <div class="sub">Broca: ${escapeHtml(bStat === "evaluated" ? `loss ${g?.metrics?.broca_loss ?? "?"}` : "pominięta")}</div>
+          </div>`;
+        }).join("");
+      }
+      const devBtn = document.getElementById("devRunStageBtn");
+      const devBusy = sleepInFlight
+        || Boolean(s?.study?.active)
+        || Boolean(s?.unified_training?.active)
+        || ["NREM_LIGHT", "NREM_DEEP", "REM_DREAMING"].includes(s?.state_mode)
+        || s?.active_op === "study"
+        || s?.active_op === "sleep";
+      if (devBtn) devBtn.disabled = devBusy;
+    }
+
+    async function toggleNeuroScaleFlag(kind) {
+      const payload = {};
+      if (kind === "egc") {
+        const cur = document.getElementById("btnToggleEgc")?.dataset?.on === "1";
+        payload.use_error_gated_clock = !cur;
+      } else if (kind === "int4") {
+        const cur = document.getElementById("btnToggleInt4")?.dataset?.on === "1";
+        payload.use_int4_synapses = !cur;
+      }
+      const res = await api("/api/neuroscale/config", payload);
+      if (!res.ok) alert(res.error || "Błąd przełączania flagi NeuroScale.");
+      poll();
+    }
+
+    async function applyNeuroScaleProfile(profile) {
+      const res = await api("/api/neuroscale/config", { neuroscale_profile: profile });
+      if (!res.ok) alert(res.error || "Błąd zmiany profilu NeuroScale.");
+      poll();
+    }
+
+    async function runDevelopmentalStageUI() {
+      const st = document.getElementById("devStageSel")?.value || "5y";
+      const trainBroca = Boolean(document.getElementById("devTrainBrocaChk")?.checked ?? true);
+      const res = await api("/api/developmental_stage", {
+        stage: st,
+        max_steps: 48,
+        train_broca: trainBroca,
+        broca_epochs: 1,
+      });
+      if (!res.ok) alert(res.error || "Nie udało się uruchomić etapu rozwojowego.");
+      await poll(true);
     }
     async function saveBrain() { await api("/api/save", {}); poll(); }
     function exportBrain() { window.location.href = "/api/export"; }

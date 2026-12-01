@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import glob
 import logging
 import os
@@ -8,7 +9,7 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import torch
 
@@ -16,6 +17,30 @@ _logger = logging.getLogger(__name__)
 
 # Global lock serializing CUDA Graph capture against background LivingBrainClock GPU work
 CUDA_GRAPH_CAPTURE_LOCK = threading.RLock()
+_CUDA_TRAINING_COUNT_LOCK = threading.Lock()
+_ACTIVE_CUDA_TRAINING_COUNT: int = 0
+
+
+def is_cuda_training_active() -> bool:
+    with _CUDA_TRAINING_COUNT_LOCK:
+        return _ACTIVE_CUDA_TRAINING_COUNT > 0
+
+
+@contextlib.contextmanager
+def cuda_training_guard() -> Iterator[None]:
+    """
+    Mark active CUDA training so concurrent inference threads skip CUDA Graph capture
+    (preventing cudaErrorStreamCaptureInvalidated / RNG offset corruption from background training).
+    """
+    global _ACTIVE_CUDA_TRAINING_COUNT
+    with CUDA_GRAPH_CAPTURE_LOCK:
+        with _CUDA_TRAINING_COUNT_LOCK:
+            _ACTIVE_CUDA_TRAINING_COUNT += 1
+    try:
+        yield
+    finally:
+        with _CUDA_TRAINING_COUNT_LOCK:
+            _ACTIVE_CUDA_TRAINING_COUNT = max(0, _ACTIVE_CUDA_TRAINING_COUNT - 1)
 
 _CSRC_DIR = Path(__file__).resolve().parent / "csrc"
 _BUILD_DIR = _CSRC_DIR / "build"
@@ -140,6 +165,9 @@ def _load_cuda_extension() -> Any:
         _CSRC_DIR / "fp8_synapse_kernels.cu",
         _CSRC_DIR / "peer_kernels.cu",
         _CSRC_DIR / "peer_cache.cpp",
+        _CSRC_DIR / "hippocampus_kernels.cu",
+        _CSRC_DIR / "cortical_step.cu",
+        _CSRC_DIR / "byte_packer.cpp",
     ]
     if not all(p.is_file() for p in sources):
         CUDA_EXT_ERROR = f"Missing C++/CUDA sources in {_CSRC_DIR}"
@@ -216,6 +244,62 @@ def shy_prune_rows_cuda(
     zero_diag: bool,
 ) -> int:
     return int(_EXT.shy_prune_rows_cuda(q_data, row_scale, float(downscale), float(eps), bool(zero_diag)))
+
+
+def three_factor_sparse_update_cuda(
+    q_data: torch.Tensor,
+    row_scale: torch.Tensor,
+    row_idx: torch.Tensor,
+    col_idx: torch.Tensor,
+    elig: torch.Tensor,
+    post_act: torch.Tensor | None,
+    inh_mask: torch.Tensor | None,
+    mod_lr: float,
+    oja_lambda: float,
+    clamp_max: float,
+    zero_diag: bool,
+    seed: int,
+) -> int:
+    return int(
+        _EXT.three_factor_sparse_update_cuda(
+            q_data,
+            row_scale,
+            row_idx,
+            col_idx,
+            elig,
+            post_act,
+            inh_mask,
+            float(mod_lr),
+            float(oja_lambda),
+            float(clamp_max),
+            bool(zero_diag),
+            int(seed),
+        )
+    )
+
+
+def event_driven_synapse_propagate_cuda(
+    q_data: torch.Tensor,
+    row_scale: torch.Tensor,
+    active_idx: torch.Tensor,
+    active_val: torch.Tensor,
+    inh_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    return _EXT.event_driven_synapse_propagate_cuda(q_data, row_scale, active_idx, active_val, inh_mask)
+
+
+def quantize_int4_block_cuda(src: torch.Tensor, stochastic: bool, seed: int) -> tuple[torch.Tensor, torch.Tensor]:
+    return _EXT.quantize_int4_block_cuda(src, bool(stochastic), int(seed))
+
+
+def event_driven_int4_propagate_cuda(
+    q_packed: torch.Tensor,
+    block_scale: torch.Tensor,
+    active_idx: torch.Tensor,
+    active_val: torch.Tensor,
+    inh_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    return _EXT.event_driven_int4_propagate_cuda(q_packed, block_scale, active_idx, active_val, inh_mask)
 
 
 def peer_forward_cuda(
@@ -332,4 +416,133 @@ def peer_flush_dirty_cpp(
             stage_v_scale,
             int(seed),
         )
+    )
+
+
+def procedural_dg_expand_batch_cuda(
+    top_idx: torch.Tensor,
+    top_val: torch.Tensor,
+    dg_size: int,
+    dg_k: int,
+    num_probes: int,
+    seed: int,
+    out_fp16: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return _EXT.procedural_dg_expand_batch_cuda(
+        top_idx, top_val, int(dg_size), int(dg_k), int(num_probes), int(seed), bool(out_fp16)
+    )
+
+
+def sparse_dot_sorted_i32_cuda(
+    q_idx: torch.Tensor,
+    q_val: torch.Tensor,
+    bank_idx: torch.Tensor,
+    bank_val: torch.Tensor,
+) -> torch.Tensor:
+    return _EXT.sparse_dot_sorted_i32_cuda(q_idx, q_val, bank_idx, bank_val)
+
+
+def sparse_bank_dense_dot_cuda(
+    q_dense: torch.Tensor,
+    bank_idx: torch.Tensor,
+    bank_val: torch.Tensor,
+) -> torch.Tensor:
+    return _EXT.sparse_bank_dense_dot_cuda(q_dense, bank_idx, bank_val)
+
+
+def adlif_stp_step_cuda(
+    basal: torch.Tensor,
+    apical: torch.Tensor,
+    inh_current: torch.Tensor | None,
+    outgoing_weight: torch.Tensor,
+    prev_release: torch.Tensor,
+    voltage: torch.Tensor,
+    adaptation: torch.Tensor,
+    threshold: torch.Tensor,
+    refractory: torch.Tensor,
+    rate: torch.Tensor,
+    resources: torch.Tensor,
+    utilization: torch.Tensor,
+    out_release: torch.Tensor,
+    dt_over_tau: float,
+    v_rest: float,
+    apical_beta: float,
+    target_rate: float,
+    stp_u0: float,
+    gain: float,
+) -> torch.Tensor:
+    return _EXT.adlif_stp_step_cuda(
+        basal, apical, inh_current, outgoing_weight, prev_release,
+        voltage, adaptation, threshold, refractory, rate, resources, utilization, out_release,
+        float(dt_over_tau), float(v_rest), float(apical_beta), float(target_rate), float(stp_u0), float(gain),
+    )
+
+
+def elig_pool_decay_cuda(
+    traces: torch.Tensor,
+    tags: torch.Tensor,
+    trace_gamma: float,
+    tag_gamma: float,
+) -> None:
+    _EXT.elig_pool_decay_cuda(traces, tags, float(trace_gamma), float(tag_gamma))
+
+
+def swbsr_nvfp4_matvec_cuda(
+    col_blocks: torch.Tensor,
+    q_packed: torch.Tensor,
+    block_scale: torch.Tensor,
+    x: torch.Tensor,
+    inh_mask: torch.Tensor | None,
+    rows: int,
+    cols: int,
+) -> torch.Tensor:
+    return _EXT.swbsr_nvfp4_matvec_cuda(col_blocks, q_packed, block_scale, x, inh_mask, int(rows), int(cols))
+
+
+def swbsr_nvfp4_local_update_cuda(
+    col_blocks: torch.Tensor,
+    q_packed: torch.Tensor,
+    block_scale: torch.Tensor,
+    y: torch.Tensor,
+    x: torch.Tensor,
+    inh_mask: torch.Tensor | None,
+    rows: int,
+    cols: int,
+    mode: int,
+    lr: float,
+    oja_decay: float,
+    clamp_max: float,
+    zero_diag: bool,
+    seed: int,
+) -> None:
+    _EXT.swbsr_nvfp4_local_update_cuda(
+        col_blocks, q_packed, block_scale, y, x, inh_mask,
+        int(rows), int(cols), int(mode), float(lr), float(oja_decay),
+        float(clamp_max), bool(zero_diag), int(seed),
+    )
+
+
+def swbsr_nvfp4_shy_prune_cuda(
+    q_packed: torch.Tensor,
+    block_scale: torch.Tensor,
+    downscale: float,
+    eps: float,
+) -> int:
+    return int(_EXT.swbsr_nvfp4_shy_prune_cuda(q_packed, block_scale, float(downscale), float(eps)))
+
+
+def encode_utf8_positional_sdr_batch_cpp(texts: list[str], dim: int) -> torch.Tensor:
+    return _EXT.encode_utf8_positional_sdr_batch_cpp(texts, int(dim))
+
+
+def pack_utf8_sequences_cpp(
+    texts: list[str],
+    max_seq_len: int,
+    bos_id: int,
+    eos_id: int,
+    pad_id: int,
+    pin_memory: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return _EXT.pack_utf8_sequences_cpp(
+        texts, int(max_seq_len), int(bos_id), int(eos_id), int(pad_id), bool(pin_memory)
     )

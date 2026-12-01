@@ -987,12 +987,22 @@ def _reasoning_system_prompt(category: str, strict_retry: bool = False) -> str:
     if category == "relational":
         task = (
             "Uważnie przeczytaj szyk zdania i kto komu coś zrobił. "
-            "Odpowiedz krótko, jednoznacznie i poprawnie po polsku (1 krótkie zdanie)."
+            "Odpowiedz w formacie: [MYŚL] <1 krótki krok z rolami> [ODP] <1 konkretne, naturalne zdanie po polsku>."
         )
     elif category == "causal":
         task = (
-            "Wyjaśnij krótko krok po kroku w 2–3 zgrabnych zdaniach: "
-            "połącz fakt 1 i fakt 2, a potem podaj jasny wniosek."
+            "Zastosuj krótki tok myślowy i odpowiedz w formacie: "
+            "[MYŚL] <1-2 zwięzłe kroki przyczyna→skutek> [ODP] <konkretna, naturalna odpowiedź po polsku>."
+        )
+    elif category in ("summarize", "plan", "compare", "logic_math", "constraints", "oneshot_rules"):
+        task = (
+            "Wykonaj zadanie użytkownika dokładnie i rzeczowo po polsku. "
+            "Jeśli zadanie wymaga rozumowania, użyj formatu: [MYŚL] <krótki plan/krok> [ODP] <gotowy wynik dla użytkownika>."
+        )
+    elif category == "multiturn":
+        task = (
+            "Prowadzisz naturalną rozmowę wieloturową po polsku. Odnieś się bezpośrednio do poprzednich wypowiedzi "
+            "w kontekście rozmowy, utrzymaj spójny wątek i odpowiedz zwięźle oraz konkretnie (1–3 zdania)."
         )
     else:
         task = (
@@ -1408,11 +1418,399 @@ def run_bielik_reasoning_subprocess(
     }
 
 
+# ── Phase 2-4 Built-in Strictly Disjoint Polish Training Packs (ZERO overlap with 30-task eval!) ──
+BUILT_IN_IGNORANCE_PAIRS: list[tuple[str, str]] = [
+    ("__nieznane_pytanie__", "Nie wiem tego jeszcze — opowiesz mi, jak to działa?"),
+    ("__nieznane_pytanie__", "Szczerze mówiąc, nie mam tej informacji w pamięci. Możesz mi to krótko wyjaśnić?"),
+    ("__nieznane_pytanie__", "Nie znam odpowiedzi na to pytanie, więc wolę nie zgadywać. Jeśli mi powiesz, chętnie zapamiętam."),
+    ("__nieznane_pytanie__", "Tego jeszcze nie wiem. Podzielisz się tym ze mną?"),
+    ("Ile kluczy mam teraz w prawej kieszeni?", "Nie mogę tego wiedzieć, bo nie widzę Twoich kieszeni."),
+    ("Co to jest wymyślone słowo „plaskot”?", "Nie znam słowa „plaskot” — jeśli to Twoje określenie, wyjaśnij mi jego znaczenie."),
+    ("O której godzinie wstał wczoraj mój sąsiad?", "Nie mam dostępu do takich prywatnych informacji, więc uczciwie mówię: nie wiem."),
+    ("Jaki tytuł ma tajna notatka na Twoim biurku?", "Nie wiem, co masz na biurku. Nie będę zgadywać."),
+]
+
+BUILT_IN_THOUGHT_REASONING_PAIRS: list[tuple[str, str]] = [
+    (
+        "Marek podarował Zosi książkę o astronomii. Kto otrzymał prezent?",
+        "[MYŚL] Sprawca: Marek daje, odbiorca: Zosia otrzymuje książkę. [ODP] Prezent otrzymała Zosia.",
+    ),
+    (
+        "Zosia podarowała Markowi książkę o astronomii. Kto otrzymał prezent?",
+        "[MYŚL] Role odwrócone: Zosia daje, a Marek otrzymuje książkę. [ODP] Prezent otrzymał Marek.",
+    ),
+    (
+        "Pies gonił zająca przez łąkę. Kto uciekał?",
+        "[MYŚL] Pies jest ścigającym, zając jest ścigany, więc to zając ucieka. [ODP] Uciekał zając.",
+    ),
+    (
+        "Zając gonił psa przez łąkę. Kto uciekał?",
+        "[MYŚL] Zając ściga, więc stroną uciekającą jest pies. [ODP] Tym razem uciekał pies.",
+    ),
+    (
+        "Jeśli pada ulewny deszcz, boisko staje się błotniste. Dzisiaj lało przez dwie godziny. Jaki będzie stan murawy?",
+        "[MYŚL] Warunek: ulewny deszcz -> błotniste boisko. Faktycznie padało 2h. [ODP] Murawa będzie mokra i błotnista.",
+    ),
+    (
+        "Kluczyk leży w małym pudełku, a pudełko jest zamknięte w zielonej szafce. Co trzeba otworzyć jako pierwsze?",
+        "[MYŚL] Kolejność od zewnątrz do wewnątrz: najpierw szafka, potem pudełko. [ODP] Najpierw trzeba otworzyć zieloną szafkę, a dopiero potem małe pudełko.",
+    ),
+    (
+        "Sosna jest wyższa od brzozy, a brzoza jest wyższa od jałowca. Które drzewo jest najniższe?",
+        "[MYŚL] Porządek wysokości: sosna > brzoza > jałowiec. [ODP] Najniższy z tej trójki jest jałowiec.",
+    ),
+    (
+        "Kraków leży nad Wisłą, a Wisła uchodzi do Bałtyku. Do jakiego morza płynie woda spod Wawelu?",
+        "[MYŚL] 2-hop: Kraków -> Wisła -> Morze Bałtyckie. [ODP] Woda z Wisły płynącej przez Kraków uchodzi do Morza Bałtyckiego.",
+    ),
+    (
+        "Pociąg jedzie 40 minut. Jeśli wsiądziesz o 14:30, o której wysiądziesz?",
+        "[MYŚL] 14:30 + 30 min = 15:00, zostaje 10 min -> 15:10. [ODP] Wysiądziesz o 15:10.",
+    ),
+    (
+        "Wszystkie ssaki oddychają płucami, a delfin jest ssakiem. Czym oddycha delfin?",
+        "[MYŚL] Reguła ogólna: ssak -> płuca. Delfin należy do ssaków. [ODP] Delfin oddycha płucami, dlatego musi wynurzać się nad wodę.",
+    ),
+    (
+        "Gdy w lodówce zabraknie prądu na dobę, lód się topi. Wczoraj była awaria zasilania przez 24 godziny. Co stało się z kostkami lodu?",
+        "[MYŚL] Brak prądu -> wzrost temperatury -> topnienie lodu. [ODP] Kostki lodu stopiły się i zamieniły w wodę.",
+    ),
+    (
+        "Bartek jest szybszy od Karola, a Karol jest szybszy od Igora. Kto dobiegnie do mety pierwszy?",
+        "[MYŚL] Prędkość: Bartek > Karol > Igor. [ODP] Pierwszy do mety dobiegnie Bartek.",
+    ),
+]
+
+BUILT_IN_MULTITURN_CONVERSATIONS: list[list[tuple[str, str]]] = [
+    [
+        ("Cześć! Jak się dzisiaj czujesz?", "Cześć! Czuję się dobrze i chętnie porozmawiam. O czym chcesz dzisiaj pogadać?"),
+        ("Chcę pogadać o fotosyntezie u roślin.", "Świetny temat! Fotosynteza to proces, w którym rośliny zamieniają światło słoneczne, wodę i dwutlenek węgla w cukry oraz tlen."),
+        ("Dlaczego jest tak ważna dla ludzi?", "Bo dostarcza tlenu do oddychania i stanowi podstawę łańcucha pokarmowego na Ziemi."),
+        ("Podaj prosty przykład z codziennego życia.", "Na przykład drzewo w parku w słoneczny dzień pobiera dwutlenek węgla z powietrza i produkuje tlen, którym oddychamy na spacerze."),
+    ],
+    [
+        ("Lubię biegać rano przed pracą.", "To świetny nawyk — poranny ruch poprawia krążenie i daje energię na resztę dnia."),
+        ("Dlaczego czasem po biegu bolą mnie łydki?", "Najczęściej przez zbyt słabą rozgrzewkę, nagłe zwiększenie dystansu albo brak rozciągania po treningu."),
+        ("A co jeśli będę biegał codziennie bez przerw?", "Bez dni regeneracji mięśnie nie zdążą się odbudować i łatwo o przeciążenie albo kontuzję."),
+        ("Czyli lepiej robić dzień przerwy?", "Tak, dzień odpoczynku albo lekki spacer między biegami pozwala mięśniom wzmocnić się i szybciej robić postępy."),
+    ],
+    [
+        ("Zaczynam uczyć się programowania w Pythonie.", "Super wybór! Python ma czytelną składnię i bardzo szybko pozwala pisać działające skrypty."),
+        ("Od czego najlepiej zacząć w pierwszym tygodniu?", "Od zmiennych, list, pętli for oraz prostych funkcji, a potem małego własnego skryptu, na przykład kalkulatora."),
+        ("Podaj przykład prostej funkcji w Pythonie.", "Na przykład: def kwadrat(x): return x * x — bierze liczbę i zwraca jej kwadrat."),
+        ("A co jeśli podam tam tekst zamiast liczby?", "Python zgłosi błąd TypeError, bo nie potrafi pomnożyć dwóch napisów przez siebie."),
+    ],
+    [
+        ("Planuję wyjazd w polskie góry na weekend.", "Brzmi świetnie! Jakie pasmo rozważasz — Tatry, Bieszczady czy Karkonosze?"),
+        ("Myślę o Karkonoszach z noclegiem w schronisku.", "Karkonosze są bardzo przyjemne na weekend, a wejście na Śnieżkę ma dobrze oznaczone szlaki."),
+        ("Co muszę koniecznie spakować?", "Wygodne buty trekkingowe, kurtkę przeciwdeszczową, warstwę termiczną, wodę, czołówkę i naładowany telefon z mapą offline."),
+        ("A jeśli pogoda nagle się załamie?", "Wtedy najlepiej zawrócić albo zejść bezpieczniejszym szlakiem do najbliższego schroniska — bezpieczeństwo jest ważniejsze niż szczyt."),
+    ],
+]
+
+# 6 Task Execution Categories (strictly disjoint from the 30-task evaluation suite!)
+BUILT_IN_TASK_EXECUTION_PAIRS: list[dict[str, str]] = [
+    # 1. Streszczanie i wyciąganie konkretów
+    {
+        "category": "summarize",
+        "q": "Streść w jednym zdaniu: Rower elektryczny ma wbudowany silnik wspomagający pedałowanie, co ułatwia pokonywanie stromych podjazdów i dłuższych tras do pracy bez nadmiernego zmęczenia.",
+        "a": "[MYŚL] Wyciągam sedno: rower elektryczny wspomaga pedałowanie silnikiem, ułatwiając podjazdy i dojazdy. [ODP] Rower elektryczny dzięki silnikowi wspomagającemu ułatwia pokonywanie podjazdów i dłuższych codziennych tras.",
+    },
+    {
+        "category": "summarize",
+        "q": "Wyciągnij 2 najważniejsze konkrety z tekstu: Pszczoły miodne zapylają ponad 70% upraw owoców i warzyw, a ich populacja spada głównie przez pestycydy i utratę łąk kwietnych.",
+        "a": "[MYŚL] Dwa fakty kluczowe: rola w zapylaniu (>70% upraw) oraz przyczyny spadku (pestycydy, brak łąk). [ODP] 1) Pszczoły zapylają ponad 70% upraw owoców i warzyw. 2) Ich liczba maleje przez pestycydy i zanik łąk kwietnych.",
+    },
+    {
+        "category": "summarize",
+        "q": "Podsumuj krótko: Regularny sen trwający 7–8 godzin konsoliduje pamięć, obniża poziom kortyzolu i poprawia koncentrację kolejnego dnia.",
+        "a": "[MYŚL] Sedno: 7–8 godzin snu wspiera pamięć, redukuje stres i poprawia skupienie. [ODP] Sen przez 7–8 godzin wzmacnia pamięć, zmniejsza stres i podnosi koncentrację następnego dnia.",
+    },
+    # 2. Planowanie krok po kroku
+    {
+        "category": "plan",
+        "q": "Ułóż krótki plan krok po kroku, jak przygotować się do prezentacji w pracy.",
+        "a": "[MYŚL] Kolejność logiczna: cel -> struktura -> slajdy -> próba na głos. [ODP] 1) Określ główny cel i odbiorców prezentacji. 2) Spisz 3–5 kluczowych punktów wystąpienia. 3) Przygotuj proste, czytelne slajdy bez ściany tekstu. 4) Przećwicz wystąpienie na głos z mierzeniem czasu.",
+    },
+    {
+        "category": "plan",
+        "q": "Rozpisz w 4 krokach plan naprawy przebitej dętki w rowerze.",
+        "a": "[MYŚL] Kolejność naprawy: zdjęcie koła -> wyjęcie dętki -> znalezienie i zaklejenie dziury -> montaż i napompowanie. [ODP] 1) Zdejmij koło i podważ oponę łyżkami. 2) Wyjmij dętkę, napompuj lekko i znajdź miejsce ucieczki powietrza. 3) Odtłuść otwór, nałóż klej i mocno dociśnij łatkę. 4) Załóż dętkę i oponę z powrotem, a potem napompuj koło.",
+    },
+    {
+        "category": "plan",
+        "q": "Jak krok po kroku uporządkować zagracone biurko?",
+        "a": "[MYŚL] Działanie etapowe: opróżnić -> wyczyścić -> posortować -> ułożyć tylko potrzebne rzeczy. [ODP] 1) Zdejmij wszystkie przedmioty z blatu. 2) Przetrzyj powierzchnię na mokro. 3) Wyrzuć śmieci i odłóż niepotrzebne rzeczy na stałe miejsce. 4) Postaw z powrotem tylko to, czego używasz codziennie.",
+    },
+    # 3. Porównywanie i analiza
+    {
+        "category": "compare",
+        "q": "Porównaj krótko kawę i zieloną herbatę pod względem działania na koncentrację.",
+        "a": "[MYŚL] Kawa: szybki skok kofeiny; zielona herbata: łagodniejsze, dłuższe pobudzenie z L-teaniną. [ODP] Kawa daje szybki i silny zastrzyk energii, ale może powodować nagły spadek po kilku godzinach. Zielona herbata działa łagodniej i stabilniej dzięki połączeniu kofeiny z L-teaniną.",
+    },
+    {
+        "category": "compare",
+        "q": "Jakie są główne zalety i wady pracy zdalnej?",
+        "a": "[MYŚL] Zalety: oszczędność czasu, elastyczność. Wady: izolacja, trudniejsze oddzielenie pracy od domu. [ODP] Zalety to brak dojazdów i większa swoboda organizacji dnia. Wady to mniejszy kontakt z zespołem oraz ryzyko zacierania granicy między pracą a odpoczynkiem.",
+    },
+    {
+        "category": "compare",
+        "q": "Czym różni się pamięć RAM od dysku SSD w komputerze?",
+        "a": "[MYŚL] RAM = bardzo szybka pamięć ulotna na aktywne dane; SSD = trwały magazyn plików po wyłączeniu. [ODP] RAM jest znacznie szybszy, ale ulotny — przechowuje aktualnie działające programy i czyści się po wyłączeniu komputera. Dysk SSD zapisuje system i pliki na stałe.",
+    },
+    # 4. Proste zadania logiczne i matematyczne
+    {
+        "category": "logic_math",
+        "q": "W koszyku jest 12 jabłek. Wyjęto 5, a potem dołożono 3 gruszki. Ile owoców jest teraz w koszyku?",
+        "a": "[MYŚL] 12 - 5 = 7 jabłek; 7 jabłek + 3 gruszki = 10 owoców łącznie. [ODP] W koszyku jest teraz 10 owoców (7 jabłek i 3 gruszki).",
+    },
+    {
+        "category": "logic_math",
+        "q": "Jeśli 3 identyczne zeszyty kosztują razem 18 złotych, ile zapłacisz za 5 takich zeszytów?",
+        "a": "[MYŚL] Cena 1 zeszytu: 18 / 3 = 6 zł. Cena 5 zeszytów: 5 * 6 = 30 zł. [ODP] Za 5 zeszytów zapłacisz 30 złotych.",
+    },
+    {
+        "category": "logic_math",
+        "q": "Napisz prostą funkcję w Pythonie, która sprawdza czy liczba jest parzysta.",
+        "a": "[MYŚL] Liczba parzysta ma resztę z dzielenia przez 2 równą zero (`n % 2 == 0`). [ODP] def czy_parzysta(n): return n % 2 == 0",
+    },
+    # 5. Instrukcje z ograniczeniami
+    {
+        "category": "constraints",
+        "q": "Wyjaśnij prosto w dokładnie 2 zdaniach, czym jest grawitacja.",
+        "a": "[MYŚL] Limit: dokładnie 2 proste zdania o przyciąganiu mas. [ODP] Grawitacja to niewidzialna siła, z jaką przyciągają się wszystkie obiekty mające masę. Dzięki niej stoimy pewnie na Ziemi, a planety krążą wokół Słońca.",
+    },
+    {
+        "category": "constraints",
+        "q": "Wymień dokładnie 3 punkty, jak oszczędzać baterię w telefonie.",
+        "a": "[MYŚL] Limit: dokładnie 3 krótkie punkty. [ODP] 1) Zmniejsz jasność ekranu. 2) Wyłącz nieużywany GPS i Bluetooth. 3) Ogranicz odświeżanie aplikacji w tle.",
+    },
+    {
+        "category": "constraints",
+        "q": "Odpowiedz jednym krótkim zdaniem: po co komputerowi karta graficzna?",
+        "a": "[MYŚL] Limit: jedno krótkie zdanie. [ODP] Karta graficzna przetwarza obraz i wykonuje szybkie obliczenia równoległe, na przykład w grach i sieciach neuronowych.",
+    },
+    # 6. Uczenie się w locie (one-shot) i zasady użytkownika
+    {
+        "category": "oneshot_rules",
+        "q": "Zapamiętaj zasadę: od teraz nazywam mój projekt „Horyzont”. Jak nazywa się mój projekt?",
+        "a": "[MYŚL] Użytkownik nadał projektowi nazwę „Horyzont” — zapisuję w pamięci roboczej i Hipokampie. [ODP] Zapamiętałem — Twój projekt nazywa się „Horyzont”.",
+    },
+    {
+        "category": "oneshot_rules",
+        "q": "Ustalmy definicję: „tryb cichy” oznacza, że odpowiadasz krótko bez zbędnych wstępów. Co oznacza tryb cichy?",
+        "a": "[MYŚL] Nowa reguła użytkownika: tryb cichy = krótkie odpowiedzi bez wstępów. [ODP] Tryb cichy oznacza krótkie, konkretne odpowiedzi bez zbędnych wstępów.",
+    },
+    {
+        "category": "oneshot_rules",
+        "q": "Kontekst rozmowy: Użytkownik: Mam na imię Tomek i lubię szachy. || Odpowiedz na: Jak mam na imię i co lubię?",
+        "a": "[MYŚL] Z pamięci roboczej PFC: imię Tomek, hobby szachy. [ODP] Masz na imię Tomek i lubisz szachy.",
+    },
+]
+
+
+def task_execution_path(state_dir: Path | str | None = None) -> Path:
+    base = Path(state_dir) if state_dir is not None else Path("brain_state")
+    return base / "teacher_tasks.jsonl"
+
+
+def load_multiturn_training_pairs(state_dir: Path | str | None = None) -> list[tuple[str, str]]:
+    """
+    Build multi-turn `(Kontekst rozmowy: ... || Odpowiedz na: ..., reply)` pairs teaching
+    Broca to read `working_memory_slots` (PFC) and maintain 3-6 turn coherence.
+    """
+    pairs: list[tuple[str, str]] = []
+    for conv in BUILT_IN_MULTITURN_CONVERSATIONS:
+        history: list[str] = []
+        for u_msg, a_msg in conv:
+            if not history:
+                pairs.append((u_msg, a_msg))
+            else:
+                ctx = " | ".join(history[-4:])
+                pairs.append((f"Kontekst rozmowy: {ctx} || Odpowiedz na: {u_msg}", a_msg))
+            history.append(f"Użytkownik: {u_msg}")
+            history.append(f"Mózg: {a_msg}")
+    return pairs
+
+
+def load_task_execution_pairs(state_dir: Path | str | None = None) -> list[tuple[str, str]]:
+    """Load built-in + Bielik-generated Polish Task Execution pairs (all 6 categories)."""
+    pairs: list[tuple[str, str]] = [(r["q"], r["a"]) for r in BUILT_IN_TASK_EXECUTION_PAIRS]
+    p = task_execution_path(state_dir)
+    if p.exists():
+        seen = {q.lower() for q, _ in pairs}
+        try:
+            for line in p.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                obj = json.loads(line)
+                q = str(obj.get("q", "")).strip()
+                a = str(obj.get("a", "")).strip()
+                if q and a and q.lower() not in seen and not is_ai_corporate_reply(a):
+                    seen.add(q.lower())
+                    pairs.append((q, a))
+        except Exception:
+            pass
+    return pairs
+
+
+def build_task_execution_prompt_queue(num_samples: int = 48) -> list[dict[str, str]]:
+    """Build a balanced queue across all 6 Polish Task Execution categories for Bielik subprocess generation."""
+    base_prompts: list[tuple[str, str]] = [
+        ("summarize", "Streść w 2 zdaniach: Kolej dużych prędkości łączy duże miasta w krótkim czasie, zużywa mniej energii na pasażera niż samolot i ogranicza emisję spalin."),
+        ("summarize", "Wyciągnij 3 konkrety z tekstu: Baterie litowo-żelazowo-fosforanowe (LFP) mają dłuższą żywotność niż NMC, są bardziej odporne na przegrzanie, ale oferują nieco niższą gęstość energii."),
+        ("plan", "Przygotuj 4-krokowy plan nauki nowego języka obcego przez 20 minut dziennie."),
+        ("plan", "Rozpisz krok po kroku, jak bezpiecznie wykonać kopię zapasową ważnych plików na komputerze."),
+        ("compare", "Porównaj jazdę pociągiem i samochodem na trasie 400 km pod kątem czasu, kosztów i wygody."),
+        ("compare", "Porównaj ogrzewanie pompą ciepła z tradycyjnym kotłem gazowym (zalety i wady)."),
+        ("logic_math", "Sklep obniżył cenę kurtki za 200 zł o 25%. Ile teraz kosztuje kurtka? Pokaż krótki tok myślenia."),
+        ("logic_math", "Pięć maszyn produkuje 5 części w 5 minut. Ile minut zajmie 10 maszynom wyprodukowanie 10 części?"),
+        ("constraints", "Wyjaśnij w dokładnie 2 zdaniach, jak działa szczepionka."),
+        ("constraints", "Wymień dokładnie 3 proste sposoby na lepsze skupienie podczas czytania książki."),
+        ("oneshot_rules", "Zapamiętaj zasadę: kiedy mówię „tryb skrótu”, odpowiadasz w maksymalnie 10 słowach. Zastosuj tryb skrótu i powiedz czym jest Słońce."),
+        ("oneshot_rules", "Kontekst rozmowy: Użytkownik: Zdefiniujmy słowo „koralik-7” jako szybki test pamięci. || Odpowiedz na: Czym jest „koralik-7”?"),
+    ]
+    out: list[dict[str, str]] = []
+    for i in range(max(6, int(num_samples))):
+        cat, q = base_prompts[i % len(base_prompts)]
+        out.append({"q": q, "category": cat, "pair_id": f"task_{i}"})
+    return out
+
+
+def generate_bielik_task_dialogues(
+    state_dir: Path | str,
+    model_id: str = "MassivDash/Bielik-4.5B-v3-heretic",
+    num_samples: int = 48,
+    device: torch.device | None = None,
+    stop_event: threading.Event | None = None,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Generate Polish Task Execution pairs (6 categories) using local Bielik in bfloat16."""
+    t0 = time.perf_counter()
+    dev = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    out_path = task_execution_path(state_dir)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    queue_items = build_task_execution_prompt_queue(num_samples=num_samples)
+    generated_pairs: list[tuple[str, str]] = []
+    tok = None
+    model = None
+    try:
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        dtype = torch.bfloat16 if (dev.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
+        try:
+            tok = AutoTokenizer.from_pretrained(model_id, local_files_only=True)
+            model = AutoModelForCausalLM.from_pretrained(model_id, dtype=dtype, attn_implementation="sdpa", local_files_only=True)
+        except Exception:
+            tok = AutoTokenizer.from_pretrained(model_id)
+            model = AutoModelForCausalLM.from_pretrained(model_id, dtype=dtype, attn_implementation="sdpa")
+        if tok.pad_token is None:
+            tok.pad_token = tok.eos_token
+        tok.padding_side = "left"
+        model.to(dev)
+        model.eval()
+        bs = 12 if dev.type == "cuda" else 1
+        with out_path.open("a", encoding="utf-8") as fh:
+            for s_idx in range(0, len(queue_items), bs):
+                if stop_event is not None and stop_event.is_set():
+                    break
+                chunk = queue_items[s_idx : s_idx + bs]
+                prompts = []
+                for it in chunk:
+                    msgs = [
+                        {"role": "system", "content": _reasoning_system_prompt(it["category"])},
+                        {"role": "user", "content": it["q"]},
+                    ]
+                    try:
+                        prompts.append(tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False))
+                    except TypeError:
+                        prompts.append(tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True))
+                enc = tok(prompts, return_tensors="pt", padding=True, truncation=True, max_length=448).to(dev)
+                in_len = enc["input_ids"].shape[1]
+                with torch.inference_mode():
+                    out_ids = model.generate(
+                        **enc, max_new_tokens=140, do_sample=True, temperature=0.62, top_p=0.90,
+                        repetition_penalty=1.08, pad_token_id=tok.pad_token_id, eos_token_id=tok.eos_token_id,
+                    )
+                for i, it in enumerate(chunk):
+                    ans = _clean_teacher_reply(tok.decode(out_ids[i, in_len:], skip_special_tokens=True), max_chars=360)
+                    if len(ans) >= 8 and not is_ai_corporate_reply(ans):
+                        rec = {"q": it["q"], "a": ans, "category": it["category"], "teacher": model_id, "ts": int(time.time())}
+                        fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                        generated_pairs.append((it["q"], ans))
+                fh.flush()
+                if progress_callback:
+                    progress_callback({"phase": "tasks", "done": min(len(queue_items), s_idx + len(chunk)), "total": len(queue_items), "generated": len(generated_pairs)})
+    finally:
+        del model, tok
+        gc.collect()
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
+    return {"generated": len(generated_pairs), "duration_s": round(time.perf_counter() - t0, 2), "pairs": generated_pairs}
+
+
+def run_bielik_tasks_subprocess(
+    state_dir: Path | str,
+    model_id: str = "MassivDash/Bielik-4.5B-v3-heretic",
+    num_samples: int = 48,
+    stop_event: threading.Event | None = None,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Run Bielik 6-category Task Execution generation in an isolated child process (zero VRAM leak)."""
+    import subprocess
+    import sys
+
+    t0 = time.perf_counter()
+    cmd = [
+        sys.executable, "-m", "brain.teacher_distill",
+        "--mode", "tasks",
+        "--state-dir", str(Path(state_dir).resolve()),
+        "--model-id", str(model_id),
+        "--num-dialogues", str(int(num_samples)),
+    ]
+    proc = subprocess.Popen(
+        cmd, cwd=str(Path(__file__).resolve().parent.parent),
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", bufsize=1,
+    )
+    last_summary: dict[str, Any] | None = None
+    stopped = False
+    try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            if stop_event is not None and stop_event.is_set():
+                stopped = True
+                proc.terminate()
+                break
+            s = line.strip()
+            if s.startswith("TEACHER_PROGRESS:") and progress_callback:
+                try:
+                    progress_callback(json.loads(s[len("TEACHER_PROGRESS:"):]))
+                except Exception:
+                    pass
+            elif s.startswith("TEACHER_DONE:"):
+                try:
+                    last_summary = json.loads(s[len("TEACHER_DONE:"):])
+                except Exception:
+                    pass
+        proc.wait(timeout=15)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+    return {
+        "generated": int((last_summary or {}).get("generated", 0)),
+        "duration_s": round(time.perf_counter() - t0, 2),
+        "stopped": stopped,
+        "returncode": proc.returncode,
+    }
+
+
 def _cli_main() -> None:
     import argparse
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("--mode", choices=["dialogue", "reasoning"], default="dialogue")
+    parser.add_argument("--mode", choices=["dialogue", "reasoning", "tasks"], default="dialogue")
     parser.add_argument("--state-dir", required=True)
     parser.add_argument("--model-id", default="MassivDash/Bielik-4.5B-v3-heretic")
     parser.add_argument("--num-dialogues", type=int, default=80)
@@ -1428,6 +1826,13 @@ def _cli_main() -> None:
 
     if args.mode == "reasoning":
         res = generate_bielik_reasoning_dialogues(
+            state_dir=args.state_dir,
+            model_id=args.model_id,
+            num_samples=args.num_dialogues,
+            progress_callback=_emit,
+        )
+    elif args.mode == "tasks":
+        res = generate_bielik_task_dialogues(
             state_dir=args.state_dir,
             model_id=args.model_id,
             num_samples=args.num_dialogues,

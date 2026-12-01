@@ -4,6 +4,7 @@ import codecs
 import logging
 import math
 import re
+import threading
 from typing import Any, Iterator
 
 import torch
@@ -13,7 +14,7 @@ import torch.nn.functional as F
 _logger = logging.getLogger(__name__)
 
 from .config import BrainConfig
-from .cuda_ops import CUDA_GRAPH_CAPTURE_LOCK
+from .cuda_ops import CUDA_GRAPH_CAPTURE_LOCK, is_cuda_training_active
 from .peer_memory import PEERMicroExpertFFN
 from .sensory_wernicke import (
     BOS_BYTE,
@@ -509,7 +510,7 @@ class _BrocaDecoderBlock(nn.Module):
         else:
             k_view, v_view = k, v
             new_self_kv = (k, v)
-            is_causal = t > 1
+            is_causal = bool(t > 1 and self_attn_mask is None)
 
         attn_self = F.scaled_dot_product_attention(
             q,
@@ -655,12 +656,20 @@ class BrocaByteTransformer(nn.Module):
         self.register_buffer("_rope_sin", rope_sin, persistent=False)
 
         # Optional activation checkpointing for long sequences on 16 GB VRAM
-        # In PEER mode VRAM usage is < 1.5 GB, so auto-disable unless explicitly forced
+        # In PEER mode VRAM usage is < 1.5 GB, so auto-disable unless explicitly forced.
+        # For MoE >= 400M params, enforce full per-layer gradient checkpointing to prevent OOM.
         force_ckpt = bool(getattr(cfg, "broca_force_gradient_checkpointing", False))
+        is_large_moe = bool(self.use_moe and self.total_parameters() >= 400_000_000)
         self.gradient_checkpointing: bool = (
-            False if (self.use_peer and not force_ckpt) else bool(getattr(cfg, "broca_gradient_checkpointing", False))
+            False
+            if (self.use_peer and not force_ckpt)
+            else (True if is_large_moe else bool(getattr(cfg, "broca_gradient_checkpointing", False)))
         )
+        self.checkpoint_every_n_layers: int = max(1, int(getattr(cfg, "broca_checkpoint_every_n_layers", 2)))
         self._last_batch_used_cuda_graph: bool = False
+        self._compiled_train_block_fn: Any = None
+        self._compile_attempted: bool = False
+        self._enable_train_compile: bool = bool(getattr(cfg, "enable_torch_compile", True))
 
         # Training statistics & MoE/PEER diagnostics (zero-sync GPU tensors)
         self.trained_steps: int = 0
@@ -679,6 +688,35 @@ class BrocaByteTransformer(nn.Module):
 
     def set_gradient_checkpointing(self, enabled: bool) -> None:
         self.gradient_checkpointing = bool(enabled)
+
+    def set_checkpoint_every_n_layers(self, n: int) -> None:
+        self.checkpoint_every_n_layers = max(1, int(n))
+
+    def _get_train_block_fn(self, device: torch.device) -> Any:
+        """
+        Return safely torch.compile'd training block forward (mode='default', dynamic=True)
+        strictly isolated from inference CUDA Graphs; falls back transparently if Triton is unavailable.
+        """
+        if (
+            not self._enable_train_compile
+            or device.type != "cuda"
+            or not hasattr(torch, "compile")
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return self._block_forward_no_cache
+        if not self._compile_attempted:
+            self._compile_attempted = True
+            try:
+                import importlib.util
+                if importlib.util.find_spec("triton") is not None:
+                    self._compiled_train_block_fn = torch.compile(
+                        self._block_forward_no_cache,
+                        mode="default",
+                        dynamic=True,
+                    )
+            except Exception:
+                self._compiled_train_block_fn = None
+        return self._compiled_train_block_fn or self._block_forward_no_cache
 
     def _get_rope(self, seq_len: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
         if seq_len <= self._rope_cos.shape[0]:
@@ -773,6 +811,9 @@ class BrocaByteTransformer(nn.Module):
         self.fluency_score = round(score, 1)
 
     def _regularize_memory_columns(self, memory_columns: torch.Tensor, clean_z: bool = False) -> torch.Tensor:
+        w_dt = self.byte_emb.weight.dtype
+        if memory_columns.dtype != w_dt:
+            memory_columns = memory_columns.to(dtype=w_dt)
         z = self.col_norm(memory_columns)
         if self.training and not clean_z:
             if self.cfg.broca_z_noise_std > 0.0:
@@ -866,6 +907,9 @@ class BrocaByteTransformer(nn.Module):
         b = memory_columns.shape[0]
         if b < 2:
             return torch.zeros((), device=memory_columns.device, dtype=torch.float32)
+        w_dt = self.byte_emb.weight.dtype
+        if memory_columns.dtype != w_dt:
+            memory_columns = memory_columns.to(dtype=w_dt)
         z_mem = self.col_norm(memory_columns)
         z_sum = self._pool_z_summary(z_mem, memory_mask=memory_mask)
         bos_z = self.bos_z_proj(z_sum)
@@ -886,6 +930,7 @@ class BrocaByteTransformer(nn.Module):
         z_summary: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
+        self_attn_mask: torch.Tensor | None,
         memory_mask: torch.Tensor | None,
         token_mask: torch.Tensor | None,
         compute_aux: bool,
@@ -896,6 +941,7 @@ class BrocaByteTransformer(nn.Module):
             z_summary=z_summary,
             rope_cos=cos,
             rope_sin=sin,
+            self_attn_mask=self_attn_mask,
             memory_mask=memory_mask,
             token_mask=token_mask,
             compute_aux=compute_aux,
@@ -910,17 +956,12 @@ class BrocaByteTransformer(nn.Module):
         memory_mask: torch.Tensor | None = None,
         token_mask: torch.Tensor | None = None,
         return_aux: bool = False,
+        doc_ids: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Parallel teacher-forced forward pass for training.
-        Args:
-          byte_ids: [B, T] int64 target-shifted bytes starting with <BOS>
-          memory_columns: [B, M_total, D] composite cortical context Z_ctx
-          memory_mask: optional [B, M_total] bool validity mask (True = valid slot)
-          token_mask: optional [B, T] bool validity mask for MoE load balancing (excludes PAD)
-          return_aux: if True, returns (logits, total_aux_loss, total_z_loss)
-        Returns:
-          logits: [B, T, 260] (or tuple with accumulated MoE aux_loss and z_loss across all layers)
+        Supports Sequence Packing via `doc_ids: [B, T] int32` (1-based document index per byte, 0=PAD),
+        enforcing a strict block-diagonal causal attention mask and Conv1D boundary reset (ZERO cross-doc bleed!).
         """
         b, t = byte_ids.shape
         device = byte_ids.device
@@ -930,33 +971,87 @@ class BrocaByteTransformer(nn.Module):
 
         x = self.byte_emb(byte_ids)  # [B, T, D]
         bos_prefix = self._norm_z_proj(self.bos_z_proj(z_summary)).unsqueeze(1)  # [B, 1, D]
-        x = torch.cat([x[:, :1, :] + bos_prefix, x[:, 1:, :]], dim=1) if t > 1 else (x + bos_prefix)
+        if doc_ids is not None:
+            is_bos = (byte_ids == BOS_BYTE).unsqueeze(-1)
+            x = torch.where(is_bos, x + bos_prefix, x)
+        else:
+            x = torch.cat([x[:, :1, :] + bos_prefix, x[:, 1:, :]], dim=1) if t > 1 else (x + bos_prefix)
 
         conv_in = F.pad(x.transpose(1, 2), (3, 0))
         local_ctx = self.local_patch_conv(conv_in).transpose(1, 2)
+        if doc_ids is not None and t > 1:
+            # Zero out local_patch_conv across document boundaries so adjacent packed samples never bleed!
+            doc_pad = F.pad(doc_ids, (3, 0), value=0)
+            same_win = (
+                (doc_pad[:, 3:] == doc_pad[:, 2:-1])
+                & (doc_pad[:, 3:] == doc_pad[:, 1:-2])
+                & (doc_pad[:, 3:] == doc_pad[:, :-3])
+                & (doc_ids > 0)
+            )
+            local_ctx = local_ctx * same_win.unsqueeze(-1).to(dtype=local_ctx.dtype)
         x = self.emb_drop(x + self.local_patch_gate * local_ctx)
 
         cos, sin = self._get_rope(t, device=device)
+
+        self_attn_mask: torch.Tensor | None = None
+        if doc_ids is not None and t > 1:
+            same_doc = doc_ids.unsqueeze(2) == doc_ids.unsqueeze(1)  # [B, T, T]
+            causal = torch.tril(torch.ones((t, t), device=device, dtype=torch.bool)).unsqueeze(0)
+            valid_tok = doc_ids.unsqueeze(2) > 0
+            # Keep self-position True on PAD rows so SDPA never produces NaN softmax on all-False rows!
+            eye = torch.eye(t, device=device, dtype=torch.bool).unsqueeze(0)
+            self_attn_mask = ((same_doc & causal & valid_tok) | (~valid_tok & eye)).unsqueeze(1)
 
         total_aux_loss = torch.zeros((), device=device, dtype=torch.float32)
         total_z_loss = torch.zeros((), device=device, dtype=torch.float32)
         want_aux = bool(self.has_sparse_router and (return_aux or self.training))
         use_ckpt = self.training and self.gradient_checkpointing and x.requires_grad
-        for blk in self.blocks:
-            if use_ckpt:
+        ckpt_step = self.checkpoint_every_n_layers
+        train_blk_fn = self._get_train_block_fn(device) if self.training else self._block_forward_no_cache
+        for blk_idx, blk in enumerate(self.blocks):
+            if use_ckpt and (blk_idx % ckpt_step == 0):
                 x, blk_aux, blk_z = torch.utils.checkpoint.checkpoint(
-                    self._block_forward_no_cache,
+                    train_blk_fn,
                     blk,
                     x,
                     z_mem,
                     z_summary,
                     cos,
                     sin,
+                    self_attn_mask,
                     memory_mask,
                     token_mask,
                     want_aux,
                     use_reentrant=False,
                 )
+            elif self.training and train_blk_fn is not self._block_forward_no_cache:
+                try:
+                    x, blk_aux, blk_z = train_blk_fn(
+                        blk,
+                        x,
+                        z_mem,
+                        z_summary,
+                        cos,
+                        sin,
+                        self_attn_mask,
+                        memory_mask,
+                        token_mask,
+                        want_aux,
+                    )
+                except Exception:
+                    self._compiled_train_block_fn = None
+                    train_blk_fn = self._block_forward_no_cache
+                    x, _, blk_aux, blk_z = blk(
+                        x,
+                        z_mem,
+                        z_summary=z_summary,
+                        rope_cos=cos,
+                        rope_sin=sin,
+                        self_attn_mask=self_attn_mask,
+                        memory_mask=memory_mask,
+                        token_mask=token_mask,
+                        compute_aux=want_aux,
+                    )
             else:
                 x, _, blk_aux, blk_z = blk(
                     x,
@@ -964,6 +1059,7 @@ class BrocaByteTransformer(nn.Module):
                     z_summary=z_summary,
                     rope_cos=cos,
                     rope_sin=sin,
+                    self_attn_mask=self_attn_mask,
                     memory_mask=memory_mask,
                     token_mask=token_mask,
                     compute_aux=want_aux,
@@ -993,21 +1089,26 @@ class BrocaByteTransformer(nn.Module):
         return_components: bool = False,
         prefix_weight: float = 1.0,
         prompt_lens: torch.Tensor | None = None,
+        packed_inputs: torch.Tensor | None = None,
+        packed_targets: torch.Tensor | None = None,
+        doc_ids: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Compute next-byte cross-entropy loss conditioned strictly on Z_ctx, plus Sparse MoE
         load-balancing aux_loss and router z_loss (when broca_use_moe=True).
-        When `prompt_lens` [B] is provided (`[BOS] + prompt_bytes + answer_bytes + [EOS]`),
-        prompt prefix bytes are preserved unmasked in `inp` and excluded from CE loss so
-        Broca learns to attend directly to verbatim prompt/memory bytes as well as Z_ctx.
+        Supports Sequence Packing via `(packed_inputs, packed_targets, doc_ids)` with block-diagonal attention.
         """
-        inp = target_byte_ids[:, :-1]
-        tgt = target_byte_ids[:, 1:]
+        if packed_inputs is not None and packed_targets is not None:
+            inp = packed_inputs
+            tgt = packed_targets
+        else:
+            inp = target_byte_ids[:, :-1]
+            tgt = target_byte_ids[:, 1:]
         seq_t = inp.shape[1]
 
         p_lens: torch.Tensor | None = None
         pos_row: torch.Tensor | None = None
-        if prompt_lens is not None and seq_t > 1:
+        if prompt_lens is not None and seq_t > 1 and doc_ids is None:
             p_lens = prompt_lens.to(device=inp.device, dtype=torch.long).clamp(min=0, max=max(0, seq_t - 1))
             pos_row = torch.arange(seq_t, device=inp.device).unsqueeze(0)  # [1, T]
 
@@ -1038,6 +1139,7 @@ class BrocaByteTransformer(nn.Module):
             memory_mask=memory_mask,
             token_mask=token_mask,
             return_aux=True,
+            doc_ids=doc_ids,
         )
         ls = float(self.cfg.broca_label_smoothing if label_smoothing is None else label_smoothing)
         pw = float(prefix_weight)
@@ -1230,11 +1332,15 @@ class BrocaByteTransformer(nn.Module):
             and device.type == "cuda"
             and self.ffn_mode in ("moe", "dense")
             and not self.training
+            and not is_cuda_training_active()
+            and threading.current_thread().name != "LivingBrainClock"
         )
         captured_graph: torch.cuda.CUDAGraph | None = None
         if use_graph:
             try:
                 with CUDA_GRAPH_CAPTURE_LOCK:
+                    if is_cuda_training_active():
+                        raise RuntimeError("background CUDA training active")
                     torch.cuda.synchronize(device)
                     capture_stream = torch.cuda.Stream(device=device)
                     capture_stream.wait_stream(torch.cuda.current_stream(device=device))
@@ -1391,11 +1497,15 @@ class BrocaByteTransformer(nn.Module):
             and device.type == "cuda"
             and self.ffn_mode in ("moe", "dense")
             and not self.training
+            and not is_cuda_training_active()
+            and threading.current_thread().name != "LivingBrainClock"
         )
         captured_graph: torch.cuda.CUDAGraph | None = None
         if use_graph:
             try:
                 with CUDA_GRAPH_CAPTURE_LOCK:
+                    if is_cuda_training_active():
+                        raise RuntimeError("background CUDA training active")
                     torch.cuda.synchronize(device)
                     capture_stream = torch.cuda.Stream(device=device)
                     capture_stream.wait_stream(torch.cuda.current_stream(device=device))
@@ -1527,8 +1637,9 @@ class BrocaByteTransformer(nn.Module):
                 prefill_ids=prefill_ids,
             )
 
-            recent_ids = torch.full((32,), PAD_BYTE, dtype=torch.long, device=device)
+            gen_hist = torch.full((max_bytes,), PAD_BYTE, dtype=torch.long, device=device)
             rep_mask = torch.zeros(BYTE_VOCAB_SIZE, dtype=torch.bool, device=device)
+            ban_mask = torch.zeros(BYTE_VOCAB_SIZE, dtype=torch.bool, device=device)
 
             # Static illegal-byte mask on GPU
             static_ban = torch.zeros(BYTE_VOCAB_SIZE, dtype=torch.bool, device=device)
@@ -1540,6 +1651,7 @@ class BrocaByteTransformer(nn.Module):
             static_ban[127] = True
 
             utf8_decoder = codecs.getincrementaldecoder("utf-8")(errors="ignore")
+            eff_ngram_pen = max(1.0, rep_pen * 1.25)
 
             for step in range(max_bytes):
                 logits = run_step(prefill_offset + step)
@@ -1551,16 +1663,34 @@ class BrocaByteTransformer(nn.Module):
                 if step < 6:
                     logits[EOS_BYTE] = -1e9
 
-                # Fully vectorized zero-alloc GPU repetition penalty
-                if rep_pen > 1.0 and step > 0:
+                # UTF-8-safe N-gram loop prevention on GPU (NEVER corrupts single Polish letters or diacritics!)
+                if rep_pen > 1.0 and step >= 2:
                     rep_mask.zero_()
-                    safe_rec = recent_ids.clamp(0, BYTE_VOCAB_SIZE - 1)
-                    rep_mask.scatter_(0, safe_rec, recent_ids < 256)
+                    # Prevent triple identical byte spam (e.g. "ZZZ", ":::", "   ")
+                    same_2 = gen_hist[step - 1] == gen_hist[step - 2]
+                    last_b = gen_hist[step - 1].clamp(0, BYTE_VOCAB_SIZE - 1)
+                    rep_mask.scatter_(0, last_b.unsqueeze(0), same_2.unsqueeze(0))
+                    if step >= 5:
+                        # 4-byte suffix match: penalize ONLY the byte that previously followed this 4-gram
+                        pat4 = gen_hist[step - 4 : step]
+                        grams4 = gen_hist[: step - 1].unfold(0, 4, 1)  # [step-4, 4]
+                        m4 = (grams4 == pat4).all(dim=-1)
+                        nxt4 = gen_hist[4:step].clamp(0, BYTE_VOCAB_SIZE - 1)
+                        rep_mask.scatter_(0, nxt4, m4)
                     logits = torch.where(
                         rep_mask,
-                        torch.where(logits > 0, logits / rep_pen, logits * rep_pen),
+                        torch.where(logits > 0, logits / eff_ngram_pen, logits * eff_ngram_pen),
                         logits,
                     )
+                    if step >= 9:
+                        # 8-byte exact phrase loop hard guard
+                        ban_mask.zero_()
+                        pat8 = gen_hist[step - 8 : step]
+                        grams8 = gen_hist[: step - 1].unfold(0, 8, 1)  # [step-8, 8]
+                        m8 = (grams8 == pat8).all(dim=-1)
+                        nxt8 = gen_hist[8:step].clamp(0, BYTE_VOCAB_SIZE - 1)
+                        ban_mask.scatter_(0, nxt8, m8)
+                        logits = torch.where(ban_mask, torch.full_like(logits, -1e4), logits)
 
                 # Branchless stochastic nucleus (top-p) sampling (only ONE GPU->CPU sync per byte!)
                 probs = F.softmax(logits / temp, dim=-1)
@@ -1580,7 +1710,7 @@ class BrocaByteTransformer(nn.Module):
                 if next_id == EOS_BYTE:
                     break
 
-                recent_ids[step % 32] = next_id
+                gen_hist[step] = next_id
                 cur_id[0, 0] = next_id
 
                 if 0 <= next_id <= 255:
@@ -1676,12 +1806,13 @@ class BrocaByteTransformer(nn.Module):
             )
             self._last_batch_used_cuda_graph = used_graph
 
-            recent_ids = torch.full((b, 32), PAD_BYTE, dtype=torch.long, device=device)
             rep_mask = torch.zeros((b, BYTE_VOCAB_SIZE), dtype=torch.bool, device=device)
+            ban_mask = torch.zeros((b, BYTE_VOCAB_SIZE), dtype=torch.bool, device=device)
             pad_vec = torch.full((b,), PAD_BYTE, dtype=torch.long, device=device)
             eos_vec = torch.full((b,), EOS_BYTE, dtype=torch.long, device=device)
             finished = torch.zeros((b,), dtype=torch.bool, device=device)
             out_tokens = torch.full((b, max_bytes), PAD_BYTE, dtype=torch.long, device=device)
+            eff_ngram_pen = max(1.0, rep_pen * 1.25)
 
             static_ban = torch.zeros(BYTE_VOCAB_SIZE, dtype=torch.bool, device=device)
             static_ban[PAD_BYTE] = True
@@ -1724,15 +1855,31 @@ class BrocaByteTransformer(nn.Module):
                     if step < 6:
                         logits[:, EOS_BYTE] = -1e9
 
-                    if rep_pen > 1.0 and step > 0:
+                    # UTF-8-safe N-gram loop prevention on GPU (preserves Polish letters/diacritics!)
+                    if rep_pen > 1.0 and step >= 2:
                         rep_mask.zero_()
-                        safe_rec = recent_ids.clamp(0, BYTE_VOCAB_SIZE - 1)
-                        rep_mask.scatter_(1, safe_rec, recent_ids < 256)
+                        same_2 = (out_tokens[:, step - 1] == out_tokens[:, step - 2]) & (out_tokens[:, step - 1] < 256)
+                        last_b = out_tokens[:, step - 1].clamp(0, BYTE_VOCAB_SIZE - 1).unsqueeze(1)
+                        rep_mask.scatter_(1, last_b, same_2.unsqueeze(1))
+                        if step >= 5:
+                            pat4 = out_tokens[:, step - 4 : step].unsqueeze(1)  # [B, 1, 4]
+                            grams4 = out_tokens[:, : step - 1].unfold(1, 4, 1)  # [B, step-4, 4]
+                            m4 = (grams4 == pat4).all(dim=-1) & (out_tokens[:, 4:step] < 256)
+                            nxt4 = out_tokens[:, 4:step].clamp(0, BYTE_VOCAB_SIZE - 1)
+                            rep_mask.scatter_(1, nxt4, m4)
                         logits = torch.where(
                             rep_mask,
-                            torch.where(logits > 0, logits / rep_pen, logits * rep_pen),
+                            torch.where(logits > 0, logits / eff_ngram_pen, logits * eff_ngram_pen),
                             logits,
                         )
+                        if step >= 9:
+                            ban_mask.zero_()
+                            pat8 = out_tokens[:, step - 8 : step].unsqueeze(1)
+                            grams8 = out_tokens[:, : step - 1].unfold(1, 8, 1)
+                            m8 = (grams8 == pat8).all(dim=-1) & (out_tokens[:, 8:step] < 256)
+                            nxt8 = out_tokens[:, 8:step].clamp(0, BYTE_VOCAB_SIZE - 1)
+                            ban_mask.scatter_(1, nxt8, m8)
+                            logits = torch.where(ban_mask, torch.full_like(logits, -1e4), logits)
 
                     probs = F.softmax(logits / temps, dim=-1)
                     sorted_probs, sorted_idx = torch.sort(probs, descending=True, dim=-1)
@@ -1754,7 +1901,6 @@ class BrocaByteTransformer(nn.Module):
                     # Branchless GPU state update (zero per-byte CPU->GPU or GPU->CPU sync!)
                     out_tokens[:, step] = torch.where(finished, pad_vec, next_ids)
                     finished = finished | (next_ids == EOS_BYTE)
-                    recent_ids[:, step % 32] = torch.where(finished, pad_vec, next_ids)
                     cur_ids[:, 0] = torch.where(finished, eos_vec, next_ids)
 
                     if (step + 1) % 16 == 0 and bool(finished.all().item()):
@@ -1783,13 +1929,23 @@ class BrocaByteTransformer(nn.Module):
                     if bool(early_gen.any().item()):
                         logits[early_gen, EOS_BYTE] = -1e9
 
-                    if rep_pen > 1.0 and step > 0:
+                    # Per-row N-gram loop prevention on generated tokens
+                    if rep_pen > 1.0 and step >= 2:
                         rep_mask.zero_()
-                        safe_rec = recent_ids.clamp(0, BYTE_VOCAB_SIZE - 1)
-                        rep_mask.scatter_(1, safe_rec, recent_ids < 256)
+                        for r_i in range(b):
+                            gp = int(gen_pos[r_i].item())
+                            if 2 <= gp <= max_bytes and not bool(finished[r_i].item()):
+                                if out_tokens[r_i, gp - 1] == out_tokens[r_i, gp - 2] and int(out_tokens[r_i, gp - 1].item()) < 256:
+                                    rep_mask[r_i, int(out_tokens[r_i, gp - 1].item())] = True
+                                if gp >= 5:
+                                    pat4 = out_tokens[r_i, gp - 4 : gp]
+                                    grams4 = out_tokens[r_i, : gp - 1].unfold(0, 4, 1)
+                                    m4 = (grams4 == pat4).all(dim=-1) & (out_tokens[r_i, 4:gp] < 256)
+                                    nxt4 = out_tokens[r_i, 4:gp].clamp(0, BYTE_VOCAB_SIZE - 1)
+                                    rep_mask[r_i].scatter_(0, nxt4, m4)
                         logits = torch.where(
                             rep_mask,
-                            torch.where(logits > 0, logits / rep_pen, logits * rep_pen),
+                            torch.where(logits > 0, logits / eff_ngram_pen, logits * eff_ngram_pen),
                             logits,
                         )
 
@@ -1814,12 +1970,6 @@ class BrocaByteTransformer(nn.Module):
                     safe_gpos = gen_pos.clamp(0, max_bytes - 1)
                     out_tokens[row_idx, safe_gpos] = torch.where(active_gen, next_ids, out_tokens[row_idx, safe_gpos])
                     finished = finished | (active_gen & (next_ids == EOS_BYTE))
-                    rec_col = safe_gpos % 32
-                    recent_ids[row_idx, rec_col] = torch.where(
-                        active_gen & (~finished),
-                        next_ids,
-                        recent_ids[row_idx, rec_col],
-                    )
                     forced_next = prefix_pad[:, min(step + 1, max_p)]
                     next_step_ids = torch.where(in_prompt, forced_next, next_ids)
                     cur_ids[:, 0] = torch.where(finished, eos_vec, next_step_ids)

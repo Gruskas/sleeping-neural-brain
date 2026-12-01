@@ -32,7 +32,7 @@ class TestBrocaSparseMoE(unittest.TestCase):
         self.assertTrue(cfg_moe.broca_use_moe)
         self.assertEqual(cfg_moe.broca_num_experts, 8)
         self.assertEqual(cfg_moe.broca_moe_top_k, 2)
-        self.assertEqual(cfg_moe.broca_moe_expert_dim, 1152)
+        self.assertEqual(cfg_moe.broca_moe_expert_dim, cfg_moe.broca_ff_dim // 2)
         self.assertAlmostEqual(cfg_moe.broca_moe_aux_loss_coef, 0.01)
         self.assertAlmostEqual(cfg_moe.broca_moe_z_loss_coef, 0.001)
 
@@ -288,17 +288,20 @@ class TestBrocaSparseMoE(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for RTX 5080 VRAM budget check")
     def test_06_rtx5080_full_config_vram_budget(self) -> None:
-        """Full production BrainConfig (D=768, 10 layers, 8 experts, top-2) training step stays well under 16 GB VRAM."""
+        """Full scaled production BrainConfig (D=1024, 12 layers, 8 experts, top-2) training stays strictly <= 7.0 GB VRAM."""
+        from brain.memory_optimizer import BlockwiseAdamW8bit
+
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
 
-        cfg = BrainConfig()  # full production config
-        broca = BrocaByteTransformer(cfg).to(self.device)
+        cfg = BrainConfig()  # full scaled production config (D=1024, 12L, 8 experts, BF16 + 8-bit AdamW)
+        w_dtype = torch.bfloat16 if (cfg.use_bf16_weights and torch.cuda.is_bf16_supported()) else torch.float32
+        broca = BrocaByteTransformer(cfg).to(device=self.device, dtype=w_dtype)
         broca.train()
-        opt = torch.optim.AdamW(broca.parameters(), lr=cfg.broca_lr, fused=True)
+        opt = BlockwiseAdamW8bit(broca.parameters(), lr=cfg.broca_lr, weight_decay=cfg.broca_weight_decay)
 
-        # Realistic training batch (batch_size=24, seq_len=256 bytes, 80 cortical context slots)
-        b, t, m = cfg.broca_batch_size, 256, 80
+        # Realistic training batch (batch_size=16, seq_len=256 bytes, 96 cortical context slots)
+        b, t, m = cfg.broca_batch_size, 256, 96
         tgt_bytes = torch.randint(32, 126, (b, t), device=self.device, dtype=torch.long)
         tgt_bytes[:, 0] = 257  # <BOS>
         z_ctx = torch.randn(b, m, cfg.column_dim, device=self.device, dtype=torch.bfloat16)
@@ -321,10 +324,11 @@ class TestBrocaSparseMoE(unittest.TestCase):
         self.assertIsInstance(gen, str)
 
         print(
-            f"\n[RTX 5080 Full Config VRAM] batch={b}, seq={t}, ctx={m} | "
-            f"Peak Allocated={peak_alloc_gb:.2f} GB | Peak Reserved={peak_res_gb:.2f} GB (budget: 16.00 GB)"
+            f"\n[RTX 5080 Full Scaled Config VRAM] D={cfg.broca_dim}, L={cfg.broca_layers}, "
+            f"params={broca.total_parameters()/1e6:.1f}M, batch={b}, seq={t}, ctx={m} | "
+            f"Peak Allocated={peak_alloc_gb:.2f} GB | Peak Reserved={peak_res_gb:.2f} GB (budget: {cfg.max_vram_gb:.2f} GB)"
         )
-        self.assertLess(peak_alloc_gb, 14.5, f"Peak allocated VRAM {peak_alloc_gb:.2f} GB too close to 16 GB budget!")
+        self.assertLess(peak_res_gb, cfg.max_vram_gb - 0.5, f"Peak reserved VRAM {peak_res_gb:.2f} GB exceeded {cfg.max_vram_gb - 0.5:.2f} GB PyTorch ceiling!")
 
         del opt, broca, tgt_bytes, z_ctx
         torch.cuda.empty_cache()

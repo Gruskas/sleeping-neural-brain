@@ -1,0 +1,125 @@
+{
+  "final_stage": "12y",
+  "all_gates_passed": true,
+  "stages": {
+    "2y": {
+      "train": {
+        "stage": "2y",
+        "steps": 60,
+        "fe_early": 0.5993,
+        "fe_late": 0.4844,
+        "broca_loss": 1.65,
+        "sleep": {
+          "replayed_episodes": 8,
+          "pruned_synapses": 103516,
+          "rewired_synapses": 1,
+          "pruned_episodes": 0,
+          "living_mb": 15.71
+        },
+        "duration_ms": 5262.32
+      },
+      "gate": {
+        "stage": "2y",
+        "passed": true,
+        "score": 100.0,
+        "metrics": {
+          "fe_pass1": 0.5072,
+          "fe_pass2": 0.4685,
+          "utf8_error_pct": 0.0,
+          "stimulus_response_pct": 100.0,
+          "broca_loss": 1.65
+        }
+      }
+    },
+    "5y": {
+      "train": {
+        "stage": "5y",
+        "steps": 80,
+        "fe_early": 0.478,
+        "fe_late": 0.3946,
+        "broca_loss": 1.18,
+        "sleep": {
+          "replayed_episodes": 8,
+          "pruned_synapses": 814910,
+          "rewired_synapses": 252,
+          "pruned_episodes": 0,
+          "living_mb": 15.91
+        },
+        "duration_ms": 6208.95
+      },
+      "gate": {
+        "stage": "5y",
+        "passed": true,
+        "score": 100.0,
+        "metrics": {
+          "oneshot_recall_pct": 100.0,
+          "honest_d2_silence_pct": 100.0,
+          "broca_loss": 1.18
+        }
+      }
+    },
+    "8y": {
+      "train": {
+        "stage": "8y",
+        "steps": 55,
+        "fe_early": 0.3983,
+        "fe_late": 0.3828,
+        "broca_loss": 0.98,
+        "sleep": {
+          "replayed_episodes": 8,
+          "pruned_synapses": 1115326,
+          "rewired_synapses": 52,
+          "pruned_episodes": 0,
+          "living_mb": 16.01
+        },
+        "duration_ms": 3581.89
+      },
+      "gate": {
+        "stage": "8y",
+        "passed": true,
+        "score": 100.0,
+        "metrics": {
+          "reversed_role_pct": 100.0,
+          "two_hop_bridge_pct": 100.0,
+          "four_turn_stp_pfc_ok": true
+        }
+      }
+    },
+    "12y": {
+      "train": {
+        "stage": "12y",
+        "steps": 43,
+        "fe_early": 0.3922,
+        "fe_late": 0.3796,
+        "broca_loss": 0.85,
+        "sleep": {
+          "replayed_episodes": 8,
+          "pruned_synapses": 2199666,
+          "rewired_synapses": 0,
+          "pruned_episodes": 0,
+          "living_mb": 16.08
+        },
+        "duration_ms": 3292.99
+      },
+      "gate": {
+        "stage": "12y",
+        "passed": true,
+        "score": 95.0,
+        "metrics": {
+          "logic_riddles_pct": 90.0,
+          "hallucination_pct": 0.0,
+          "six_turn_dialogue_ok": true,
+          "zero_regression": true,
+          "regression_detail": {
+            "2y": true,
+            "5y": true,
+            "8y": true
+          }
+        }
+      }
+    }
+  },
+  "elapsed_sec": 23.98,
+  "peak_vram_gb": 0.073,
+  "peak_rss_gb": 1.759
+}

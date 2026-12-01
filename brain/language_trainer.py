@@ -1033,7 +1033,7 @@ def _iter_single_parquet_pairs(
 
 def iter_parquet_polish_pairs(
     parquet_path: str | Path | list[str | Path],
-    continuation_ratio: float = 0.35,
+    continuation_ratio: float = 0.40,
     min_chars: int = 32,
     max_chars: int = 230,
     arrow_batch_size: int = 128,
@@ -1046,8 +1046,8 @@ def iter_parquet_polish_pairs(
     Low-RAM streaming generator over one OR multiple Polish Parquet corpora (e.g. Wikipedia
     `train-00000-of-00006.parquet` + FineWeb Polish `000_00000.parquet` interleaved round-robin).
     Yields `(source_sentence, target_sentence)` pairs:
-      - ~65% denoising autoencoding `(s, s)` -> teaches crisp Polish orthography, declension & syntax
-      - ~35% adjacent sentence continuation `(s_i, s_{i+1})` -> teaches grammatical flow & coherent responses
+      - ~60% denoising autoencoding `(s, s)` -> teaches crisp Polish orthography, declension & syntax
+      - ~40% adjacent sentence continuation `(s_i, s_{i+1})` -> teaches grammatical flow & coherent responses
     """
     if isinstance(parquet_path, (list, tuple)):
         paths = [Path(p) for p in parquet_path if Path(p).exists()]
@@ -1113,7 +1113,7 @@ def iter_parquet_polish_pairs(
 
 def iter_processed_corpus_pairs(
     base_dir: str | Path = ".",
-    continuation_ratio: float = 0.35,
+    continuation_ratio: float = 0.40,
     min_chars: int = 32,
     max_chars: int = 230,
     max_pairs: int | None = None,
@@ -1139,6 +1139,103 @@ def iter_processed_corpus_pairs(
             yielded += 1
             if max_pairs is not None and yielded >= max_pairs:
                 return
+
+
+def iter_stage1_polish_stream(
+    base_dir: str | Path = ".",
+    max_pairs: int | None = None,
+    continuation_ratio: float = 0.40,
+    min_chars: int = 28,
+    max_chars: int = 230,
+) -> Iterator[tuple[str, str]]:
+    """
+    Unified Phase 1 Polish language stream combining (round-robin, zero full-file RAM load):
+      - `data/corpora/processed/tinystories_pl.jsonl`
+      - `data/corpora/processed/speakleash.jsonl`
+      - `train-00000-of-00006.parquet` & `000_00000.parquet`
+    Yields 60% denoising `(s, s)` + 40% continuation `(s_i, s_{i+1})` pairs.
+    """
+    import json as _json
+
+    root = Path(base_dir).resolve()
+    proc_dir = root / "data" / "corpora" / "processed"
+    cont_mod = max(2, int(round(1.0 / max(0.05, min(0.95, continuation_ratio)))))
+
+    def _iter_jsonl_pairs(fpath: Path) -> Iterator[tuple[str, str]]:
+        if not fpath.is_file():
+            return
+        idx_local = 0
+        try:
+            with fpath.open("r", encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = _json.loads(line)
+                    except Exception:
+                        continue
+                    raw = obj.get("text", "") if isinstance(obj, dict) else (obj if isinstance(obj, str) else "")
+                    if not isinstance(raw, str) or len(raw) < min_chars:
+                        continue
+                    sents = [
+                        s
+                        for s in split_clean_sentences(raw[:2400], min_chars=min_chars, max_chars=max_chars)
+                        if _is_grammatical_polish_sentence(s, min_chars=min_chars, max_chars=max_chars)
+                    ]
+                    for i, cur in enumerate(sents):
+                        if i + 1 < len(sents) and (idx_local % cont_mod in (0, 2)):
+                            yield (cur, sents[i + 1])
+                        else:
+                            yield (cur, cur)
+                        idx_local += 1
+        except Exception:
+            return
+
+    gens: list[Iterator[tuple[str, str]]] = []
+    for jf in (
+        "tinystories_pl.jsonl",
+        "speakleash.jsonl",
+        "wikipedia_pl.jsonl",
+        "finepdfs_edu_pl.jsonl",
+        "polish_dynaword.jsonl",
+    ):
+        p = proc_dir / jf
+        if p.is_file():
+            gens.append(_iter_jsonl_pairs(p))
+
+    pq_files = [root / name for name in ("train-00000-of-00006.parquet", "000_00000.parquet") if (root / name).is_file()]
+    if pq_files:
+        gens.append(
+            iter_parquet_polish_pairs(
+                pq_files,
+                continuation_ratio=continuation_ratio,
+                min_chars=min_chars,
+                max_chars=max_chars,
+                max_pairs=None,
+            )
+        )
+
+    if not gens:
+        for txt in build_denoising_corpus(include_base=True, include_curriculum=True, max_samples=256):
+            yield (txt, txt)
+        return
+
+    yielded = 0
+    active = list(gens)
+    while active:
+        next_active: list[Iterator[tuple[str, str]]] = []
+        for g in active:
+            try:
+                pair = next(g)
+            except StopIteration:
+                continue
+            yield pair
+            yielded += 1
+            if max_pairs is not None and yielded >= max_pairs:
+                return
+            next_active.append(g)
+        active = next_active
 
 
 def train_reasoning_with_bielik(
